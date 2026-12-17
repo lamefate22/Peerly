@@ -1,0 +1,19 @@
+[package]
+name = "peerly-signaling"
+version = "1.0.0"
+edition = "2024"
+
+[dependencies]
+rustls = { version = "0.23.49", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+clap = { version = "4.6.10", features = ["derive", "env"] }
+tokio = { version = "1.54.2", features = ["full"] }
+signaling-proto = { path = "../signaling-proto" }
+uuid = { version = "1.29", features = ["v4"] }
+tracing-subscriber = "0.3.24"
+tokio-tungstenite = "0.30"
+rustls-pki-types = "1.15"
+tokio-rustls = "0.26.6"
+thiserror = "2.0.21"
+getrandom = "0.4.4"
+futures = "0.3.34"
+tracing = "0.1.45"
