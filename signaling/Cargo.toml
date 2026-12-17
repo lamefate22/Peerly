@@ -2,6 +2,7 @@
 name = "peerly-signaling"
 version = "1.0.0"
 edition = "2024"
+license = "MIT"
 
 [dependencies]
 rustls = { version = "0.23.49", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }

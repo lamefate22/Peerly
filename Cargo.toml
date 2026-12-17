@@ -6,6 +6,7 @@ resolver = "2"
 name = "Peerly"
 version = "1.0.0"
 edition = "2024"
+license = "MIT"
 
 [dependencies]
 libp2p = { version = "0.57.1", features = ["request-response", "identify", "tokio", "noise", "yamux", "cbor", "mdns", "kad", "tcp", "quic", "upnp"] }
