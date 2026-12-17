@@ -1,0 +1,6 @@
+# Шаблон конфигурации Caddy для Peerly Signaling с авто-TLS (Let's Encrypt).
+# Замените `your-subdomain.duckdns.org` на ваш бесплатный домен DuckDNS или свой домен.
+
+your-subdomain.duckdns.org {
+	reverse_proxy 127.0.0.1:9000
+}
