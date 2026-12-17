@@ -1,7 +1,7 @@
 # Peerly
 
 ![Version](https://img.shields.io/badge/version-1.0.0-1f6feb?style=flat-square)
-[![Rust](https://img.shields.io/badge/rust-1.100.1%20(edition%202024)-f74c00?style=flat-square&logo=rust&logoColor=white)](https://www.rust-lang.org/)
+[![Rust](https://img.shields.io/badge/rust-1.100.1-f74c00?style=flat-square&logo=rust&logoColor=white)](https://www.rust-lang.org/)
 ![GPUI](https://img.shields.io/badge/gpui-0.3.0-2f81f7?style=flat-square)
 ![GPUI-Kit](https://img.shields.io/badge/gpui--kit-1.0.0-238636?style=flat-square)
 ![libp2p](https://img.shields.io/badge/libp2p-0.57.1-6e40c9?style=flat-square)
