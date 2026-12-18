@@ -1,0 +1,57 @@
+# syntax=docker/dockerfile:1
+
+ARG UBUNTU_VERSION=22.04
+ARG RUST_VERSION=1.100.1
+
+FROM ubuntu:${UBUNTU_VERSION} AS builder
+
+ARG RUST_VERSION
+ENV DEBIAN_FRONTEND=noninteractive \
+    RUSTUP_HOME=/usr/local/rustup \
+    CARGO_HOME=/usr/local/cargo \
+    PATH=/usr/local/cargo/bin:${PATH}
+
+# Системные зависимости для сборки aws-lc-sys, шрифтов и Linux-бэкенда GPUI (X11/Wayland).
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    build-essential \
+    ca-certificates \
+    clang \
+    cmake \
+    curl \
+    libclang-dev \
+    libegl-dev \
+    libfontconfig1-dev \
+    libfreetype-dev \
+    libssl-dev \
+    libvulkan-dev \
+    libwayland-dev \
+    libx11-dev \
+    libxcb-render0-dev \
+    libxcb-shape0-dev \
+    libxcb-xfixes0-dev \
+    libxcb1-dev \
+    libxkbcommon-dev \
+    libxkbcommon-x11-dev \
+    pkg-config \
+    && rm -rf /var/lib/apt/lists/*
+
+# Устанавливаем Rust-тулчейн фиксированной версии для воспроизводимой релизной сборки.
+RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+    | sh -s -- -y --no-modify-path --profile minimal --default-toolchain "${RUST_VERSION}"
+
+WORKDIR /app
+COPY . .
+
+# Собираем клиент и signaling-сервер с BuildKit-кэшем реестра Cargo и артефактов target.
+RUN --mount=type=cache,id=peerly-cargo-registry,target=/usr/local/cargo/registry \
+    --mount=type=cache,id=peerly-cargo-git,target=/usr/local/cargo/git \
+    --mount=type=cache,id=peerly-linux-target,target=/app/target \
+    cargo build --release --workspace --locked && \
+    mkdir -p /out && \
+    cp /app/target/release/Peerly /out/Peerly && \
+    cp /app/target/release/peerly-signaling /out/peerly-signaling && \
+    strip /out/Peerly /out/peerly-signaling
+
+FROM scratch AS export
+COPY --from=builder /out/Peerly /Peerly
+COPY --from=builder /out/peerly-signaling /peerly-signaling
