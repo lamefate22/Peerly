@@ -819,11 +819,19 @@ impl PeerlyView {
             theme.foreground,
         );
 
+        let tooltip_style = TooltipStyle {
+            popover: theme.popover,
+            border: theme.border,
+            fg: theme.foreground,
+            secondary_fg: theme.secondary_foreground,
+            font_family: theme.font_family.clone(),
+        };
+
         let mut card = v_flex()
             .id(("report-tree-row", idx))
-            .gap_2()
-            .px_2p5()
-            .py_2()
+            .gap_1()
+            .px_2()
+            .py_1()
             .rounded(px(INNER_BOX_RADIUS))
             .hover(|style| style.bg(theme.colors.list_hover))
             .child(
@@ -843,54 +851,24 @@ impl PeerlyView {
             );
 
         if let Some(hash) = hash_hex {
-            let hash_for_copy = hash.to_string();
-            let hash_box = h_flex()
-                .items_center()
-                .justify_between()
-                .gap_2()
-                .min_w_0()
-                .px_2p5()
-                .py_1()
-                .rounded(px(6.))
-                .bg(theme.popover)
-                .border_1()
-                .border_color(theme.border)
-                .child(
-                    div()
-                        .flex_shrink_0()
-                        .px_1p5()
-                        .py_0p5()
-                        .rounded(px(4.))
-                        .bg(theme.muted)
-                        .text_xs()
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(theme.muted_foreground)
-                        .child(locale.transfer_report_hash_label.clone()),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .overflow_hidden()
-                        .text_xs()
-                        .text_color(theme.secondary_foreground)
-                        .child(hash.to_string()),
-                )
-                .child(
-                    Button::new(("copy-report-hash", idx))
-                        .ghost()
-                        .xsmall()
-                        .icon(IconName::Copy)
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.copy_text(hash_for_copy.clone(), cx);
-                        })),
-                );
-
-            let mut hash_wrapper = h_flex().min_w_0();
-            if row.depth > 0 {
-                hash_wrapper = hash_wrapper.pl(px(row.depth as f32 * 16.0));
-            }
-            card = card.child(hash_wrapper.child(div().flex_1().min_w_0().child(hash_box)));
+            let hash_label = locale.transfer_report_hash_label.clone();
+            let hash_value = hash.to_string();
+            let hash_for_copy = hash_value.clone();
+            card = card
+                .cursor_pointer()
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.copy_text(hash_for_copy.clone(), cx);
+                }))
+                .tooltip(move |window, cx| {
+                    build_styled_tooltip(
+                        vec![format!("{hash_label}: {hash_value}")],
+                        None,
+                        tooltip_style.clone(),
+                        window,
+                        cx,
+                    )
+                }
+            );
         }
 
         card.into_any_element()
