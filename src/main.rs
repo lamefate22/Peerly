@@ -1,4 +1,6 @@
 #![forbid(unsafe_code)]
+// В release-сборке на Windows скрываем консольное окно при запуске двойным кликом, сохраняя вывод в debug-разработке.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 extern crate gpui_kit as gpui;
 
@@ -28,7 +30,7 @@ use network::{
     event_loop::CoreRunOptions,
     swarm::{self, PeerlyBehaviour, REQUEST_TIMEOUT},
 };
-use std::path::Path;
+use std::{io::IsTerminal, path::Path};
 
 /// Локальный TCP-адрес прослушивания по умолчанию (`0.0.0.0` для LAN/UPnP и localhost).
 const DEFAULT_LISTEN_ADDR: &str = "/ip4/0.0.0.0/tcp/0";
@@ -55,7 +57,9 @@ fn main() -> Result<(), errors::PeerlyError> {
         None => paths::AppPaths::from_mode(initial_config.general.app_directory_mode)?,
     };
     let version = env!("CARGO_PKG_VERSION");
-    let _guard = log::initialize_logger(&dirs.app_logs_dir)?;
+    // При запуске GUI двойным кликом без терминала пишем логи только в файл, без слоя stderr.
+    let enable_stderr = args.headless || std::io::stderr().is_terminal();
+    let _guard = log::initialize_logger(&dirs.app_logs_dir, enable_stderr)?;
 
     tracing::info!(
         data_dir = %dirs.app_dir.display(),

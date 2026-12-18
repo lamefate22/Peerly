@@ -867,8 +867,7 @@ impl PeerlyView {
                         window,
                         cx,
                     )
-                }
-            );
+                });
         }
 
         card.into_any_element()
