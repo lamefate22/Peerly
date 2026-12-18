@@ -2,6 +2,7 @@
 
 use super::components::*;
 use super::*;
+use crate::storage::resolver;
 
 impl PeerlyView {
     /// Отрисовывает модальное окно входящего предложения обмена файлами.
@@ -697,7 +698,7 @@ impl PeerlyView {
         let reveal_target = if transfer.entries.len() > 1
             && let Some(first) = transfer.entries.first()
         {
-            saved_target.join(&first.relative_path)
+            saved_target.join(resolver::normalize_path(&first.relative_path))
         } else {
             saved_target.clone()
         };
