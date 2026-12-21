@@ -1,6 +1,8 @@
 //! Общие UI-компоненты и панели основного окна PeerlyView.
 
 use super::*;
+use crate::app::handle::NatStatus;
+use gpui_kit::{SharedString, prelude::FluentBuilder};
 
 /// Возвращает единый контейнер карточки модального окна с общими размерами и отступами.
 pub(super) fn modal_card_container(
@@ -515,7 +517,9 @@ impl PeerlyView {
         };
 
         let mut listen_rows = v_flex().gap_1().min_w_0();
-        if self.snapshot.listen_addresses.is_empty() {
+        let has_any_addr = !self.snapshot.external_addresses.is_empty()
+            || !self.snapshot.listen_addresses.is_empty();
+        if !has_any_addr {
             listen_rows = listen_rows.child(
                 div()
                     .text_xs()
@@ -523,10 +527,22 @@ impl PeerlyView {
                     .child(locale.no_listen_addresses.clone()),
             );
         } else {
-            for (idx, addr) in self.snapshot.listen_addresses.iter().enumerate() {
-                let addr_str = addr.to_string();
-                let addr_for_copy = addr_str.clone();
-                listen_rows = listen_rows.child(
+            let public_badge_color = if self.snapshot.nat_status == NatStatus::DirectExternal {
+                theme.success
+            } else {
+                theme.colors.blue
+            };
+            let mut row_idx = 0usize;
+            let mut build_addr_row =
+                |addr: &Multiaddr,
+                 badge: SharedString,
+                 badge_color: gpui_kit::Hsla,
+                 badge_bg: gpui_kit::Hsla,
+                 text_color: gpui_kit::Hsla| {
+                    let addr_str = addr.to_string();
+                    let addr_for_copy = addr_str.clone();
+                    let idx = row_idx;
+                    row_idx += 1;
                     h_flex()
                         .items_center()
                         .justify_between()
@@ -534,10 +550,21 @@ impl PeerlyView {
                         .min_w_0()
                         .child(
                             div()
+                                .flex_shrink_0()
+                                .px_1p5()
+                                .py_0p5()
+                                .rounded(px(4.))
+                                .bg(badge_bg)
+                                .text_xs()
+                                .text_color(badge_color)
+                                .child(badge),
+                        )
+                        .child(
+                            div()
                                 .flex_1()
                                 .min_w_0()
                                 .text_xs()
-                                .text_color(theme.muted_foreground)
+                                .text_color(text_color)
                                 .child(addr_str),
                         )
                         .child(
@@ -548,10 +575,47 @@ impl PeerlyView {
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.copy_text(addr_for_copy.clone(), cx);
                                 })),
-                        ),
-                );
+                        )
+                };
+            for addr in &self.snapshot.external_addresses {
+                listen_rows = listen_rows.child(build_addr_row(
+                    addr,
+                    locale.address_public_badge.clone(),
+                    public_badge_color,
+                    public_badge_color.opacity(0.16),
+                    theme.foreground,
+                ));
+            }
+            for addr in &self.snapshot.listen_addresses {
+                listen_rows = listen_rows.child(build_addr_row(
+                    addr,
+                    locale.address_local_badge.clone(),
+                    theme.muted_foreground,
+                    theme.popover,
+                    theme.muted_foreground,
+                ));
             }
         }
+        let warning_color = theme.warning;
+        let build_warning_row = |text: SharedString| {
+            h_flex()
+                .items_center()
+                .gap_2()
+                .text_xs()
+                .text_color(warning_color)
+                .child(
+                    Icon::new(IconName::ShieldAlert)
+                        .xsmall()
+                        .text_color(warning_color),
+                )
+                .child(text)
+        };
+        let tun_warning = self
+            .snapshot
+            .tun_detected
+            .then(|| build_warning_row(locale.tun_vpn_warning.clone()));
+        let nat_warning = (self.snapshot.nat_status == NatStatus::PortRewriting)
+            .then(|| build_warning_row(locale.nat_port_rewriting_warning.clone()));
 
         let code_pill = match &self.snapshot.signaling {
             SignalingStatus::Registered { code, .. } => {
@@ -634,6 +698,8 @@ impl PeerlyView {
                     .border_color(theme.border)
                     .child(listen_rows),
             )
+            .when_some(tun_warning, |el, warning| el.child(warning))
+            .when_some(nat_warning, |el, warning| el.child(warning))
             .child(
                 h_flex()
                     .gap_2()
