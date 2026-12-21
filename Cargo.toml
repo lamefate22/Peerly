@@ -12,7 +12,7 @@ license = "MIT"
 libp2p = { version = "0.57.1", features = ["request-response", "identify", "tokio", "noise", "yamux", "cbor", "mdns", "kad", "tcp", "quic"] }
 rustls = { version = "0.23.49", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 tokio-tungstenite = { version = "0.30", features = ["rustls-tls-native-roots"] }
-igd-next = { version = "0.17.1", features = ["aio_tokio"] }
+igd-next = { version = "0.18.0", features = ["aio_tokio"] }
 uuid = { version = "1.29", features = ["v4", "serde"] }
 serde = { version = "1.0.230", features = ["derive"] }
 clap = { version = "4.6.10", features = ["derive"] }
@@ -22,7 +22,7 @@ tracing-subscriber = "0.3.24"
 tracing-appender = "0.2.6"
 thiserror = "2.0.21"
 getrandom = "0.4.4"
-gpui-kit = "1.0.0"
+gpui-kit = "1.1.0"
 futures = "0.3.34"
 tracing = "0.1.45"
 blake3 = "1.8.9"
