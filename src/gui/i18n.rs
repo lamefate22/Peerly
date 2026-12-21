@@ -27,6 +27,14 @@ pub struct UiLocale {
     pub listen_addresses_label: SharedString,
     /// Текст при отсутствии активных адресов прослушивания.
     pub no_listen_addresses: SharedString,
+    /// Короткая метка публичного внешнего адреса узла.
+    pub address_public_badge: SharedString,
+    /// Короткая метка локального адреса прослушивания.
+    pub address_local_badge: SharedString,
+    /// Предупреждение, когда UDP-зонд зафиксировал переназначение порта NAT.
+    pub nat_port_rewriting_warning: SharedString,
+    /// Предупреждение при обнаружении активного TUN VPN-интерфейса (`198.18.0.0/15`).
+    pub tun_vpn_warning: SharedString,
     /// Всплывающее уведомление после копирования в буфер обмена.
     pub copied_notice: SharedString,
     /// Подсказка в поле ввода кода или прямого адреса.
@@ -349,6 +357,30 @@ impl UiLocale {
                 "Ожидание..."
             } else {
                 "Waiting..."
+            }
+            .into(),
+            address_public_badge: if russian {
+                "Публичный"
+            } else {
+                "Public"
+            }
+            .into(),
+            address_local_badge: if russian {
+                "Локальный"
+            } else {
+                "Local"
+            }
+            .into(),
+            nat_port_rewriting_warning: if russian {
+                "NAT меняет внешний порт"
+            } else {
+                "NAT rewrites port"
+            }
+            .into(),
+            tun_vpn_warning: if russian {
+                "Обнаружен TUN VPN"
+            } else {
+                "TUN VPN detected"
             }
             .into(),
             copied_notice: "OK".into(),
