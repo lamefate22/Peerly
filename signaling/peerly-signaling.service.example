@@ -1,0 +1,27 @@
+[Unit]
+Description=Peerly Signaling Registrar (WebSocket + UDP echo)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=peerly
+Group=peerly
+# Флаг --trust-proxy обязателен за локальным Caddy/Nginx, чтобы observed_ip содержал реальный IP клиента, а не 127.0.0.1.
+ExecStart=/usr/local/bin/peerly-signaling --ws-listen 127.0.0.1:9000 --udp-listen 0.0.0.0:9001 --trust-proxy
+Restart=on-failure
+RestartSec=5
+Environment=RUST_LOG=info
+
+# Базовое ограничение прав процесса (серверу не нужен доступ к файловой системе).
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ProtectKernelTunables=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_INET AF_INET6
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target
