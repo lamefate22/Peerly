@@ -187,12 +187,10 @@ async fn find_gateway(lan_ips: &[Ipv4Addr]) -> DiscoveryResult {
     let mut tasks: JoinSet<(Ipv4Addr, Result<Gateway<Tokio>, igd_next::SearchError>)> =
         JoinSet::new();
     for &lan_ip in lan_ips {
-        let opts = SearchOptions {
-            bind_addr: SocketAddr::new(IpAddr::V4(lan_ip), 0),
-            timeout: Some(UPNP_SEARCH_TIMEOUT),
-            single_search_timeout: Some(UPNP_SINGLE_SEARCH_TIMEOUT),
-            ..Default::default()
-        };
+        let mut opts = SearchOptions::default();
+        opts.bind_addr = SocketAddr::new(IpAddr::V4(lan_ip), 0);
+        opts.timeout = Some(UPNP_SEARCH_TIMEOUT);
+        opts.single_search_timeout = Some(UPNP_SINGLE_SEARCH_TIMEOUT);
         tracing::info!(%lan_ip, "Searching for UPnP IGD gateway on LAN interface");
         tasks.spawn(async move {
             let res = search_gateway(opts).await;
@@ -365,7 +363,21 @@ pub async fn run_worker(mut cmd_rx: mpsc::Receiver<UpnpCommand>, evt_tx: mpsc::S
         tokio::select! {
             cmd = cmd_rx.recv() => {
                 match cmd {
-                    Some(UpnpCommand::EnsureMappings(addrs)) => {
+                    Some(UpnpCommand::EnsureMappings(mut addrs)) => {
+                        // Схлопываем пачку подряд пришедших NewListenAddr (TCP/QUIC по всем интерфейсам) в один проход.
+                        let mut shutdown_requested = false;
+                        while let Ok(next_cmd) = cmd_rx.try_recv() {
+                            match next_cmd {
+                                UpnpCommand::EnsureMappings(latest) => addrs = latest,
+                                UpnpCommand::Shutdown => {
+                                    shutdown_requested = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if shutdown_requested {
+                            break;
+                        }
                         let lan_before = extract_lan_ips(&listen_addrs);
                         listen_addrs = addrs;
                         let lan_after = extract_lan_ips(&listen_addrs);
@@ -373,8 +385,14 @@ pub async fn run_worker(mut cmd_rx: mpsc::Receiver<UpnpCommand>, evt_tx: mpsc::S
                             search_attempts = 0;
                             notified_not_found = false;
                             notified_non_routable = false;
+                            next_retry = None;
                         }
-                        if connected.is_none() && !lan_after.is_empty() && search_attempts < MAX_SEARCH_ATTEMPTS {
+                        let retry_ready = next_retry.is_none_or(|deadline| Instant::now() >= deadline);
+                        if connected.is_none()
+                            && !lan_after.is_empty()
+                            && search_attempts < MAX_SEARCH_ATTEMPTS
+                            && retry_ready
+                        {
                             search_attempts = search_attempts.saturating_add(1);
                             match find_gateway(&lan_after).await {
                                 DiscoveryResult::Found(gw) => {
