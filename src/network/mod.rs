@@ -5,3 +5,4 @@ pub mod model;
 pub mod peer_catalog;
 pub mod signaling;
 pub mod swarm;
+pub mod upnp;

@@ -7,7 +7,7 @@ use crate::errors::{Network, PeerlyError};
 use libp2p::request_response::{self, ProtocolSupport, cbor};
 use libp2p::{
     StreamProtocol, Swarm, SwarmBuilder, identify, identity::Keypair, mdns, noise, quic,
-    swarm::NetworkBehaviour, tcp, upnp, yamux,
+    swarm::NetworkBehaviour, tcp, yamux,
 };
 use std::time::Duration;
 
@@ -18,7 +18,7 @@ const QUIC_KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(12);
 /// Максимальное окно простоя QUIC и Swarm-соединений до разрыва по таймауту.
 const TRANSPORT_IDLE_TIMEOUT: Duration = Duration::from_secs(90);
 
-/// Комбинированное сетевое поведение узла Peerly (`mDNS`, `UPnP`, `Identify`, `request-response`).
+/// Комбинированное сетевое поведение узла Peerly (`mDNS`, `Identify`, `request-response`).
 #[allow(
     unreachable_code,
     reason = "Генерируется внутри derive-макроса NetworkBehaviour из libp2p 0.57"
@@ -26,7 +26,6 @@ const TRANSPORT_IDLE_TIMEOUT: Duration = Duration::from_secs(90);
 #[derive(NetworkBehaviour)]
 pub struct PeerlyBehaviour {
     pub mdns: mdns::tokio::Behaviour,
-    pub upnp: upnp::tokio::Behaviour,
     pub identify: identify::Behaviour,
     pub messages: cbor::Behaviour<Request, Response>,
 }
@@ -51,8 +50,6 @@ pub fn build_swarm(keypair: Keypair, version: &str) -> Result<Swarm<PeerlyBehavi
             let mdns =
                 mdns::tokio::Behaviour::new(mdns::Config::default(), key.public().to_peer_id())?;
 
-            let upnp = upnp::tokio::Behaviour::default();
-
             let identify = identify::Behaviour::new(identify::Config::new(
                 format!("/peerly/{version}"),
                 key.public(),
@@ -73,7 +70,6 @@ pub fn build_swarm(keypair: Keypair, version: &str) -> Result<Swarm<PeerlyBehavi
 
             Ok(PeerlyBehaviour {
                 mdns,
-                upnp,
                 identify,
                 messages,
             })

@@ -95,6 +95,7 @@ fn main() -> Result<(), errors::PeerlyError> {
             initial_notice,
             offer_timeout: REQUEST_TIMEOUT,
             reconnect_window: network::event_loop::RECONNECT_GRACE_WINDOW,
+            enable_upnp: true,
         },
     ));
     drop(rt_guard);

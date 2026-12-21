@@ -39,6 +39,7 @@ impl CoreState {
                         );
                     }
                     self.listen_addresses.push(full_address);
+                    self.push_upnp_mappings();
                     self.push_signaling_candidates();
                     self.publish_snapshot();
                 }
@@ -146,36 +147,6 @@ impl CoreState {
                     self.publish_snapshot();
                 }
             }
-            PeerlyBehaviourEvent::Upnp(upnp_event) => match upnp_event {
-                upnp::Event::NewExternalAddr {
-                    local_addr,
-                    external_addr,
-                } => {
-                    tracing::info!(%local_addr, %external_addr, "UPnP mapped external address");
-                    self.add_confirmed_external_addr(external_addr);
-                }
-                upnp::Event::ExpiredExternalAddr {
-                    local_addr,
-                    external_addr,
-                } => {
-                    tracing::info!(%local_addr, %external_addr, "UPnP external address expired");
-                    self.confirmed_external_addresses
-                        .retain(|a| a != &external_addr);
-                    self.recompute_nat_status();
-                    self.push_signaling_candidates();
-                    self.publish_snapshot();
-                }
-                upnp::Event::GatewayNotFound => {
-                    tracing::info!(
-                        "UPnP IGD gateway not found (manual port forwarding or NAT punch required)"
-                    );
-                }
-                upnp::Event::NonRoutableGateway => {
-                    tracing::warn!(
-                        "UPnP gateway has non-routable external address (possible double NAT / CGNAT)"
-                    );
-                }
-            },
             PeerlyBehaviourEvent::Identify(identify::Event::Received { peer_id, info, .. }) => {
                 tracing::info!(
                     %peer_id,

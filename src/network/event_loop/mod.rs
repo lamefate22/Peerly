@@ -16,6 +16,7 @@ use super::signaling::{self, SignalingCommand, SignalingEvent};
 #[cfg(test)]
 use super::swarm::REQUEST_TIMEOUT;
 use super::swarm::{PeerlyBehaviour, PeerlyBehaviourEvent};
+use super::upnp::{self, UpnpCommand, UpnpEvent};
 use crate::app::handle::{
     AppCommand, AppSnapshot, NatStatus, SignalingStatus, TransferDirection, TransferStage,
     build_updated_config, resolve_effective_download_dir, validate_direct_peer_address,
@@ -44,7 +45,6 @@ use libp2p::{
         ResponseChannel,
     },
     swarm::{DialError, SwarmEvent, dial_opts::DialOpts},
-    upnp,
 };
 use std::collections::HashMap;
 use std::net::IpAddr;
@@ -58,6 +58,8 @@ use uuid::Uuid;
 const IO_EVENT_CAPACITY: usize = 32;
 /// Ёмкость каналов взаимодействия с клиентом signaling.
 const SIGNALING_CHANNEL_CAPACITY: usize = 128;
+/// Ёмкость каналов взаимодействия с фоновым воркером UPnP.
+const UPNP_CHANNEL_CAPACITY: usize = 16;
 /// Таймаут застоя активной передачи (при отсутствии прогресса чанков в течение 60 секунд).
 const ACTIVE_TRANSFER_STALL_TIMEOUT: Duration = Duration::from_secs(60);
 /// Окно ожидания восстановления соединения при обрыве во время активной передачи.
@@ -84,6 +86,7 @@ pub struct CoreRunOptions {
     pub initial_notice: Option<String>,
     pub offer_timeout: Duration,
     pub reconnect_window: Duration,
+    pub enable_upnp: bool,
 }
 
 impl CoreRunOptions {
@@ -97,6 +100,7 @@ impl CoreRunOptions {
             initial_notice: None,
             offer_timeout: REQUEST_TIMEOUT,
             reconnect_window: RECONNECT_GRACE_WINDOW,
+            enable_upnp: false,
         }
     }
 }
@@ -214,6 +218,7 @@ struct CoreState {
     last_progress_snapshot_at: Option<Instant>,
     signaling_status: SignalingStatus,
     signaling_tx: mpsc::Sender<SignalingCommand>,
+    upnp_tx: Option<mpsc::Sender<UpnpCommand>>,
     last_notice: Option<String>,
     last_notice_seq: u64,
     settings_save_seq: u64,
@@ -289,6 +294,7 @@ impl CoreState {
             last_progress_snapshot_at: None,
             signaling_status: initial_signaling,
             signaling_tx,
+            upnp_tx: None,
             last_notice: options.initial_notice,
             last_notice_seq: u64::from(has_initial_notice),
             settings_save_seq: 0,
@@ -485,6 +491,48 @@ impl CoreState {
                 None => NatStatus::Unknown,
             }
         };
+    }
+
+    fn push_upnp_mappings(&self) {
+        let Some(upnp_tx) = self.upnp_tx.as_ref() else {
+            return;
+        };
+        if let Err(err) =
+            upnp_tx.try_send(UpnpCommand::EnsureMappings(self.listen_addresses.clone()))
+        {
+            tracing::debug!(%err, "Failed to enqueue UPnP mapping update");
+        }
+    }
+
+    fn handle_upnp_event(&mut self, event: UpnpEvent) {
+        match event {
+            UpnpEvent::Mapped {
+                local_addr,
+                external_addr,
+            } => {
+                tracing::info!(%local_addr, %external_addr, "UPnP mapped external address");
+                self.add_confirmed_external_addr(external_addr);
+            }
+            UpnpEvent::Removed { external_addr } => {
+                tracing::info!(%external_addr, "UPnP external address removed");
+                self.confirmed_external_addresses
+                    .retain(|a| a != &external_addr);
+                self.recompute_nat_status();
+                self.push_signaling_candidates();
+                self.publish_snapshot();
+            }
+            UpnpEvent::GatewayNotFound => {
+                tracing::info!(
+                    "UPnP IGD gateway not found on LAN interfaces (manual port forwarding or NAT punch required)"
+                );
+            }
+            UpnpEvent::NonRoutableGateway { ip } => {
+                tracing::warn!(
+                    %ip,
+                    "UPnP gateway has non-routable external address (possible double NAT / CGNAT)"
+                );
+            }
+        }
     }
 
     fn push_signaling_candidates(&mut self) {
@@ -1084,10 +1132,20 @@ pub async fn run_with_options(
     let (io_tx, mut io_rx) = mpsc::channel(IO_EVENT_CAPACITY);
     let (sig_cmd_tx, sig_cmd_rx) = mpsc::channel(SIGNALING_CHANNEL_CAPACITY);
     let (sig_evt_tx, mut sig_evt_rx) = mpsc::channel(SIGNALING_CHANNEL_CAPACITY);
+    let (upnp_evt_tx, mut upnp_evt_rx) = mpsc::channel(UPNP_CHANNEL_CAPACITY);
+    let enable_upnp = options.enable_upnp;
 
     let local_peer_id = *swarm.local_peer_id();
     let history_path = options.app_dir.join(HISTORY_FILE_NAME);
     let mut state = CoreState::new(swarm, snapshots_tx, io_tx, sig_cmd_tx, options);
+    let upnp_task = if enable_upnp {
+        let (upnp_cmd_tx, upnp_cmd_rx) = mpsc::channel(UPNP_CHANNEL_CAPACITY);
+        state.upnp_tx = Some(upnp_cmd_tx);
+        Some(tokio::spawn(upnp::run_worker(upnp_cmd_rx, upnp_evt_tx)))
+    } else {
+        drop(upnp_evt_tx);
+        None
+    };
     let history_limit = state.active_config.general.history_limit;
     let initial_history = match load_history(&history_path, history_limit).await {
         Ok(entries) => entries,
@@ -1138,6 +1196,11 @@ pub async fn run_with_options(
                     state.handle_signaling_event(event);
                 }
             }
+            upnp_event = upnp_evt_rx.recv() => {
+                if let Some(event) = upnp_event {
+                    state.handle_upnp_event(event);
+                }
+            }
             _ = async {
                 match next_deadline {
                     Some(deadline) => tokio::time::sleep_until(deadline).await,
@@ -1154,8 +1217,28 @@ pub async fn run_with_options(
         chunker.flush_and_release().await;
     }
     let sig_tx = state.signaling_tx.clone();
-    // Освобождаем состояние до ожидания sig_task, чтобы закрытие канала гарантированно разблокировало воркер.
+    let upnp_tx = state.upnp_tx.take();
+    // Освобождаем состояние до ожидания фоновых задач, чтобы закрытие каналов гарантированно разблокировало воркеры.
     drop(state);
+    if let Some(upnp_tx) = upnp_tx {
+        if tokio::time::timeout(
+            Duration::from_millis(250),
+            upnp_tx.send(UpnpCommand::Shutdown),
+        )
+        .await
+        .is_err()
+        {
+            tracing::debug!("Timed out sending shutdown to UPnP worker; closing channel");
+        }
+        drop(upnp_tx);
+    }
+    if let Some(task) = upnp_task
+        && tokio::time::timeout(Duration::from_secs(3), task)
+            .await
+            .is_err()
+    {
+        tracing::debug!("Timed out waiting for UPnP worker shutdown");
+    }
     if tokio::time::timeout(
         Duration::from_millis(250),
         sig_tx.send(SignalingCommand::Shutdown),

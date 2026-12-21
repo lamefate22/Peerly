@@ -9,9 +9,10 @@ edition = "2024"
 license = "MIT"
 
 [dependencies]
-libp2p = { version = "0.57.1", features = ["request-response", "identify", "tokio", "noise", "yamux", "cbor", "mdns", "kad", "tcp", "quic", "upnp"] }
+libp2p = { version = "0.57.1", features = ["request-response", "identify", "tokio", "noise", "yamux", "cbor", "mdns", "kad", "tcp", "quic"] }
 rustls = { version = "0.23.49", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 tokio-tungstenite = { version = "0.30", features = ["rustls-tls-native-roots"] }
+igd-next = { version = "0.17.1", features = ["aio_tokio"] }
 uuid = { version = "1.29", features = ["v4", "serde"] }
 serde = { version = "1.0.230", features = ["derive"] }
 clap = { version = "4.6.10", features = ["derive"] }

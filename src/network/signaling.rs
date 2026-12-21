@@ -302,7 +302,7 @@ pub fn is_tun_multiaddr(addr: &Multiaddr) -> bool {
     })
 }
 
-fn is_virtual_or_shared_ipv4(octets: [u8; 4]) -> bool {
+pub(super) fn is_virtual_or_shared_ipv4(octets: [u8; 4]) -> bool {
     // 198.18.0.0/15 (TUN/benchmark), 100.64.0.0/10 (CGNAT/Tailscale/Hamachi)
     // и 26.0.0.0/8 (виртуальная адаптерная сеть Radmin VPN).
     is_tun_ipv4(octets) || (octets[0] == 100 && (64..=127).contains(&octets[1])) || octets[0] == 26
