@@ -496,8 +496,23 @@ impl CoreState {
             }
             SignalingEvent::ObservedPublicIp(ip) => {
                 if self.observed_public_ip != Some(ip) {
+                    tracing::info!(%ip, public = signaling::is_public_ip(ip), "Observed IP updated from signaling");
                     self.observed_public_ip = Some(ip);
+                    self.recompute_nat_status();
                     self.push_signaling_candidates();
+                    self.publish_snapshot();
+                }
+            }
+            SignalingEvent::UdpProbeResult(observation) => {
+                let ip = observation.observed_addr.ip();
+                let changed = self.observed_public_ip != Some(ip)
+                    || self.udp_port_preserved != Some(observation.port_preserved);
+                if changed {
+                    self.observed_public_ip = Some(ip);
+                    self.udp_port_preserved = Some(observation.port_preserved);
+                    self.recompute_nat_status();
+                    self.push_signaling_candidates();
+                    self.publish_snapshot();
                 }
             }
             SignalingEvent::PunchRequested {

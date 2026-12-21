@@ -17,7 +17,7 @@ use super::signaling::{self, SignalingCommand, SignalingEvent};
 use super::swarm::REQUEST_TIMEOUT;
 use super::swarm::{PeerlyBehaviour, PeerlyBehaviourEvent};
 use crate::app::handle::{
-    AppCommand, AppSnapshot, SignalingStatus, TransferDirection, TransferStage,
+    AppCommand, AppSnapshot, NatStatus, SignalingStatus, TransferDirection, TransferStage,
     build_updated_config, resolve_effective_download_dir, validate_direct_peer_address,
 };
 use crate::app::history::{
@@ -37,7 +37,7 @@ use crate::storage::manifest::{PreparedBatch, collect_and_hash_sources, resolve_
 use crate::storage::resume::{FileResumeState, plan_destination_resume};
 use futures::StreamExt;
 use libp2p::{
-    Multiaddr, PeerId, Swarm, mdns,
+    Multiaddr, PeerId, Swarm, identify, mdns,
     multiaddr::Protocol,
     request_response::{
         Event, InboundFailure, InboundRequestId, Message, OutboundFailure, OutboundRequestId,
@@ -183,8 +183,12 @@ struct CoreState {
     last_peer_addrs: HashMap<PeerId, Vec<Multiaddr>>,
     signaling_peers: HashMap<PeerId, Vec<Multiaddr>>,
     listen_addresses: Vec<Multiaddr>,
-    external_addresses: Vec<Multiaddr>,
+    confirmed_external_addresses: Vec<Multiaddr>,
+    candidate_external_addresses: Vec<Multiaddr>,
     observed_public_ip: Option<IpAddr>,
+    udp_port_preserved: Option<bool>,
+    nat_status: NatStatus,
+    last_published_candidates: Vec<String>,
     dispatcher: RequestDispatcher,
     session: Option<ActiveSession>,
     chunker: Option<(u32, ChunkFile)>,
@@ -219,6 +223,7 @@ struct CoreState {
     config_save_in_flight: bool,
     history_save_in_flight: bool,
     last_notice_critical: bool,
+    tun_detected: bool,
 }
 
 impl CoreState {
@@ -253,8 +258,12 @@ impl CoreState {
             last_peer_addrs: HashMap::new(),
             signaling_peers: HashMap::new(),
             listen_addresses: Vec::new(),
-            external_addresses: Vec::new(),
+            confirmed_external_addresses: Vec::new(),
+            candidate_external_addresses: Vec::new(),
             observed_public_ip: None,
+            udp_port_preserved: None,
+            nat_status: NatStatus::Unknown,
+            last_published_candidates: Vec::new(),
             dispatcher: RequestDispatcher::new(),
             session: None,
             chunker: None,
@@ -289,6 +298,7 @@ impl CoreState {
             config_save_in_flight: false,
             history_save_in_flight: false,
             last_notice_critical: has_initial_notice,
+            tun_detected: false,
         }
     }
 
@@ -383,6 +393,9 @@ impl CoreState {
         let snapshot = AppSnapshot {
             local_peer_id: *self.swarm.local_peer_id(),
             listen_addresses: self.listen_addresses.clone(),
+            external_addresses: self.collect_snapshot_external_addresses(),
+            observed_public_ip: self.observed_public_ip,
+            nat_status: self.nat_status,
             peers: AppSnapshot::collect_peers_with_sources(
                 &self.catalog,
                 &self.connected_peers,
@@ -401,6 +414,7 @@ impl CoreState {
             last_notice_seq: self.last_notice_seq,
             settings_save_seq: self.settings_save_seq,
             last_notice_critical: self.last_notice_critical,
+            tun_detected: self.tun_detected,
         };
         self.last_progress_snapshot_at = Some(Instant::now());
         self.snapshots_tx.send_replace(snapshot);
@@ -422,13 +436,74 @@ impl CoreState {
         self.publish_snapshot();
     }
 
-    fn push_signaling_candidates(&self) {
+    fn with_local_peer_suffix(&self, addr: &Multiaddr) -> Multiaddr {
+        let local_peer = *self.swarm.local_peer_id();
+        if matches!(addr.iter().last(), Some(Protocol::P2p(_))) {
+            addr.clone()
+        } else {
+            addr.clone().with(Protocol::P2p(local_peer))
+        }
+    }
+
+    /// Возвращает уникальные публичные адреса узла (подтверждённые UPnP/Identify + синтезированные от signaling).
+    fn collect_snapshot_external_addresses(&self) -> Vec<Multiaddr> {
+        let mut out: Vec<Multiaddr> = Vec::new();
+        let mut push_unique = |addr: &Multiaddr| {
+            if addr.iter().any(|p| matches!(p, Protocol::P2pCircuit))
+                || !signaling::is_public_multiaddr(addr)
+            {
+                return;
+            }
+            let full = self.with_local_peer_suffix(addr);
+            if !out.contains(&full) {
+                out.push(full);
+            }
+        };
+
+        for addr in &self.confirmed_external_addresses {
+            push_unique(addr);
+        }
+        if let Some(ip) = self.observed_public_ip {
+            for addr in signaling::synthesize_observed_public_addrs(&self.listen_addresses, ip) {
+                push_unique(&addr);
+            }
+        }
+        out
+    }
+
+    fn recompute_nat_status(&mut self) {
+        let has_confirmed_public = self
+            .confirmed_external_addresses
+            .iter()
+            .any(signaling::is_public_multiaddr);
+        self.nat_status = if has_confirmed_public {
+            NatStatus::DirectExternal
+        } else {
+            match self.udp_port_preserved {
+                Some(false) => NatStatus::PortRewriting,
+                Some(true) => NatStatus::PortPreserving,
+                None => NatStatus::Unknown,
+            }
+        };
+    }
+
+    fn push_signaling_candidates(&mut self) {
         let candidates = signaling::build_candidates_list(
             *self.swarm.local_peer_id(),
-            &self.external_addresses,
-            &self.listen_addresses,
+            &self.confirmed_external_addresses,
             self.observed_public_ip,
+            &self.candidate_external_addresses,
+            &self.listen_addresses,
         );
+        if candidates != self.last_published_candidates {
+            tracing::info!(
+                count = candidates.len(),
+                nat_status = ?self.nat_status,
+                ?candidates,
+                "Updated signaling candidates"
+            );
+            self.last_published_candidates = candidates.clone();
+        }
         if let Err(err) = self
             .signaling_tx
             .try_send(SignalingCommand::UpdateCandidates(candidates))
@@ -437,13 +512,37 @@ impl CoreState {
         }
     }
 
-    fn add_external_candidate(&mut self, addr: Multiaddr) {
-        if !addr.iter().any(|p| matches!(p, Protocol::P2pCircuit))
-            && !self.external_addresses.contains(&addr)
-        {
-            self.external_addresses.push(addr);
-            self.push_signaling_candidates();
+    fn is_valid_external_addr(addr: &Multiaddr) -> bool {
+        !addr.iter().any(|p| match p {
+            Protocol::P2pCircuit => true,
+            Protocol::Ip4(ip) => ip.is_unspecified(),
+            Protocol::Ip6(ip) => ip.is_unspecified(),
+            _ => false,
+        })
+    }
+
+    fn add_confirmed_external_addr(&mut self, addr: Multiaddr) {
+        if !Self::is_valid_external_addr(&addr) {
+            return;
         }
+        self.candidate_external_addresses.retain(|a| a != &addr);
+        if !self.confirmed_external_addresses.contains(&addr) {
+            self.confirmed_external_addresses.push(addr);
+            self.recompute_nat_status();
+            self.push_signaling_candidates();
+            self.publish_snapshot();
+        }
+    }
+
+    fn add_candidate_external_addr(&mut self, addr: Multiaddr) {
+        if !Self::is_valid_external_addr(&addr)
+            || self.confirmed_external_addresses.contains(&addr)
+            || self.candidate_external_addresses.contains(&addr)
+        {
+            return;
+        }
+        self.candidate_external_addresses.push(addr);
+        self.push_signaling_candidates();
     }
 
     fn send_response(&mut self, channel: ResponseChannel<Response>, response: Response) {

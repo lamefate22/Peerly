@@ -52,11 +52,20 @@ pub enum SignalingCommand {
     Shutdown,
 }
 
+/// Результат одиночного UDP-echo зонда для определения публичного IP и сохранения порта NAT.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UdpProbeObservation {
+    pub observed_addr: SocketAddr,
+    pub local_port: u16,
+    pub port_preserved: bool,
+}
+
 /// События от фонового клиента signaling в главный цикл ядра.
 #[derive(Debug, Clone)]
 pub enum SignalingEvent {
     StatusChanged(SignalingStatus),
     ObservedPublicIp(IpAddr),
+    UdpProbeResult(UdpProbeObservation),
     PunchRequested {
         peer_id: PeerId,
         candidates: Vec<Multiaddr>,
@@ -65,46 +74,119 @@ pub enum SignalingEvent {
     Notice(String),
 }
 
+/// Возвращает `true`, если IP-адрес является глобально маршрутизируемым (не LAN/CGNAT/VPN/loopback).
+pub fn is_public_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            !v4.is_private()
+                && !v4.is_loopback()
+                && !v4.is_link_local()
+                && !v4.is_unspecified()
+                && !v4.is_broadcast()
+                && !v4.is_multicast()
+                && !v4.is_documentation()
+                && !is_virtual_or_shared_ipv4(v4.octets())
+        }
+        IpAddr::V6(v6) => {
+            let first = v6.segments()[0];
+            let is_unique_local = (first & 0xfe00) == 0xfc00;
+            let is_unicast_link_local = (first & 0xffc0) == 0xfe80;
+            !v6.is_loopback()
+                && !v6.is_unspecified()
+                && !v6.is_multicast()
+                && !is_unique_local
+                && !is_unicast_link_local
+        }
+    }
+}
+
+/// Возвращает `true`, если первый IP-компонент `Multiaddr` является публичным (глобально маршрутизируемым).
+pub fn is_public_multiaddr(addr: &Multiaddr) -> bool {
+    match addr.iter().next() {
+        Some(Protocol::Ip4(ip)) => is_public_ip(IpAddr::V4(ip)),
+        Some(Protocol::Ip6(ip)) => is_public_ip(IpAddr::V6(ip)),
+        _ => false,
+    }
+}
+
 /// Собирает детерминированный список кандидатов адресов без relay (`p2p-circuit`).
+///
+/// Порядок приоритетов (с ограничением `MAX_CANDIDATES`):
+/// 1. Публичные подтверждённые внешние адреса (`UPnP` / `ExternalAddrConfirmed`), QUIC раньше TCP.
+/// 2. Синтезированные публичные адреса на базе `observed_ip` и локальных портов, QUIC раньше TCP.
+/// 3. Неподтверждённые публичные кандидаты (`NewExternalAddrCandidate`), QUIC раньше TCP.
+/// 4. Приватные внешние адреса (если signaling работает в локальной сети).
+/// 5. Локальные LAN-адреса, затем виртуальные адаптеры и loopback.
 pub fn build_candidates_list(
     local_peer_id: PeerId,
-    external_addrs: &[Multiaddr],
-    listen_addrs: &[Multiaddr],
+    confirmed_external_addrs: &[Multiaddr],
     observed_ip: Option<IpAddr>,
+    candidate_external_addrs: &[Multiaddr],
+    listen_addrs: &[Multiaddr],
 ) -> Vec<String> {
     let mut seen: HashSet<String> = HashSet::new();
     let mut out: Vec<String> = Vec::with_capacity(MAX_CANDIDATES);
 
-    // 1. Внешние адреса от UPnP/Identify имеют наивысший приоритет.
-    for addr in external_addrs {
+    let confirmed_prioritized = prioritize_quic(confirmed_external_addrs);
+    // 1. Подтверждённые публичные адреса от UPnP / ExternalAddrConfirmed.
+    for addr in confirmed_prioritized
+        .iter()
+        .copied()
+        .filter(|a| is_public_multiaddr(a))
+    {
         push_candidate(&mut out, &mut seen, addr, local_peer_id);
     }
 
     // 2. Синтезированные публичные адреса на базе наблюдаемого IP от сервера и локальных портов (QUIC приоритетнее TCP).
+    let listen_prioritized = prioritize_quic(listen_addrs);
     if let Some(ip) = observed_ip
-        && !ip.is_loopback()
+        && is_public_ip(ip)
     {
-        for addr in prioritize_quic(listen_addrs) {
+        for addr in listen_prioritized.iter().copied() {
             if let Some(synth) = replace_ip_with_observed(addr, ip) {
                 push_candidate(&mut out, &mut seen, &synth, local_peer_id);
             }
         }
     }
 
-    // 3. Обычные LAN-адреса, затем виртуальные адаптеры (CGNAT/TUN), затем loopback.
-    let prioritized = prioritize_quic(listen_addrs);
-    for addr in prioritized
+    // 3. Неподтверждённые публичные кандидаты (Identify).
+    let candidate_prioritized = prioritize_quic(candidate_external_addrs);
+    for addr in candidate_prioritized
+        .iter()
+        .copied()
+        .filter(|a| is_public_multiaddr(a))
+    {
+        push_candidate(&mut out, &mut seen, addr, local_peer_id);
+    }
+
+    // 4. Приватные внешние адреса (полезно, когда signaling развёрнут в локальной сети).
+    for addr in confirmed_prioritized
+        .iter()
+        .copied()
+        .filter(|a| !is_public_multiaddr(a))
+        .chain(
+            candidate_prioritized
+                .iter()
+                .copied()
+                .filter(|a| !is_public_multiaddr(a)),
+        )
+    {
+        push_candidate(&mut out, &mut seen, addr, local_peer_id);
+    }
+
+    // 5. Обычные LAN-адреса, затем виртуальные адаптеры (CGNAT/TUN), затем loopback.
+    for addr in listen_prioritized
         .iter()
         .copied()
         .filter(|a| !is_loopback_multiaddr(a) && !is_virtual_or_shared_multiaddr(a))
         .chain(
-            prioritized
+            listen_prioritized
                 .iter()
                 .copied()
                 .filter(|a| is_virtual_or_shared_multiaddr(a)),
         )
         .chain(
-            prioritized
+            listen_prioritized
                 .iter()
                 .copied()
                 .filter(|a| is_loopback_multiaddr(a)),
@@ -163,6 +245,26 @@ fn prioritize_quic(addrs: &[Multiaddr]) -> Vec<&Multiaddr> {
     quic
 }
 
+/// Синтезирует список уникальных публичных адресов на основе `observed_ip` и локальных портов прослушивания.
+pub fn synthesize_observed_public_addrs(
+    listen_addrs: &[Multiaddr],
+    observed_ip: IpAddr,
+) -> Vec<Multiaddr> {
+    if !is_public_ip(observed_ip) {
+        return Vec::new();
+    }
+    let mut seen: HashSet<Multiaddr> = HashSet::new();
+    let mut out: Vec<Multiaddr> = Vec::new();
+    for addr in prioritize_quic(listen_addrs) {
+        if let Some(synth) = replace_ip_with_observed(addr, observed_ip)
+            && seen.insert(synth.clone())
+        {
+            out.push(synth);
+        }
+    }
+    out
+}
+
 fn replace_ip_with_observed(addr: &Multiaddr, observed: IpAddr) -> Option<Multiaddr> {
     let mut iter = addr.iter();
     let first = iter.next()?;
@@ -187,16 +289,28 @@ fn is_loopback_multiaddr(addr: &Multiaddr) -> bool {
     })
 }
 
+/// Возвращает `true`, если IPv4-адрес принадлежит диапазону TUN-адаптера (`198.18.0.0/15`).
+fn is_tun_ipv4(octets: [u8; 4]) -> bool {
+    octets[0] == 198 && (octets[1] == 18 || octets[1] == 19)
+}
+
+/// Возвращает `true`, если `Multiaddr` относится к TUN-интерфейсу (`198.18.0.0/15`).
+pub fn is_tun_multiaddr(addr: &Multiaddr) -> bool {
+    addr.iter().any(|proto| match proto {
+        Protocol::Ip4(ip) => is_tun_ipv4(ip.octets()),
+        _ => false,
+    })
+}
+
+fn is_virtual_or_shared_ipv4(octets: [u8; 4]) -> bool {
+    // 198.18.0.0/15 (TUN/benchmark), 100.64.0.0/10 (CGNAT/Tailscale/Hamachi)
+    // и 26.0.0.0/8 (виртуальная адаптерная сеть Radmin VPN).
+    is_tun_ipv4(octets) || (octets[0] == 100 && (64..=127).contains(&octets[1])) || octets[0] == 26
+}
+
 fn is_virtual_or_shared_multiaddr(addr: &Multiaddr) -> bool {
     addr.iter().any(|proto| match proto {
-        Protocol::Ip4(ip) => {
-            let octets = ip.octets();
-            // 198.18.0.0/15 (TUN/benchmark), 100.64.0.0/10 (CGNAT/Tailscale/Hamachi)
-            // и 26.0.0.0/8 (виртуальная адаптерная сеть Radmin VPN).
-            (octets[0] == 198 && (octets[1] == 18 || octets[1] == 19))
-                || (octets[0] == 100 && (64..=127).contains(&octets[1]))
-                || octets[0] == 26
-        }
+        Protocol::Ip4(ip) => is_virtual_or_shared_ipv4(ip.octets()),
         _ => false,
     })
 }
@@ -623,7 +737,7 @@ async fn handle_server_message(
     url: &url::Url,
     heartbeat: &mut tokio::time::Interval,
     was_registered: &mut bool,
-    udp_tx: &mpsc::Sender<IpAddr>,
+    udp_tx: &mpsc::Sender<UdpProbeObservation>,
     event_tx: &mpsc::Sender<SignalingEvent>,
 ) {
     match decode_json_bounded::<ServerMessage>(text) {
@@ -639,13 +753,19 @@ async fn handle_server_message(
             heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             heartbeat.tick().await;
 
+            tracing::info!(
+                ?observed_ip,
+                ?udp_echo_port,
+                "Signaling server registration payload received"
+            );
+
             if let Some(ip_str) = observed_ip {
                 match ip_str.parse::<IpAddr>() {
                     Ok(ip) => {
                         let _ = event_tx.send(SignalingEvent::ObservedPublicIp(ip)).await;
                     }
                     Err(err) => {
-                        tracing::debug!(%err, ip = %ip_str, "Invalid observed_ip from signaling server");
+                        tracing::warn!(%err, ip = %ip_str, "Invalid observed_ip from signaling server");
                     }
                 }
             }
@@ -653,8 +773,8 @@ async fn handle_server_message(
             if let (Some(host), Some(port)) = (url.host_str().map(str::to_string), udp_echo_port) {
                 let udp_tx_clone = udp_tx.clone();
                 tokio::spawn(async move {
-                    if let Some(addr) = probe_udp_echo(&host, port).await {
-                        let _ = udp_tx_clone.send(addr.ip()).await;
+                    if let Some(observation) = probe_udp_echo(&host, port).await {
+                        let _ = udp_tx_clone.send(observation).await;
                     }
                 });
             }
@@ -693,12 +813,19 @@ async fn handle_server_message(
                 .filter_map(|raw| match raw.parse::<Multiaddr>() {
                     Ok(addr) => Some(addr),
                     Err(err) => {
-                        tracing::debug!(%err, candidate = %raw, "Ignoring unparseable remote candidate");
+                        tracing::warn!(%err, candidate = %raw, "Ignoring unparseable remote candidate");
                         None
                     }
                 })
                 .filter(|addr| !addr.iter().any(|p| matches!(p, Protocol::P2pCircuit)))
                 .collect();
+            tracing::info!(
+                peer_id = %parsed_peer,
+                start_after_ms,
+                candidate_count = parsed_addrs.len(),
+                candidates = ?remote_candidates,
+                "Received PunchCommand from signaling server"
+            );
             let _ = event_tx
                 .send(SignalingEvent::PunchRequested {
                     peer_id: parsed_peer,
@@ -745,7 +872,7 @@ async fn run_single_connection(
     // Первый тик срабатывает мгновенно; сбрасываем его после Registered.
     heartbeat.tick().await;
 
-    let (udp_tx, mut udp_rx) = mpsc::channel::<IpAddr>(4);
+    let (udp_tx, mut udp_rx) = mpsc::channel::<UdpProbeObservation>(4);
 
     loop {
         tokio::select! {
@@ -765,8 +892,8 @@ async fn run_single_connection(
                 }
             }
             observed = udp_rx.recv() => {
-                if let Some(ip) = observed {
-                    let _ = event_tx.send(SignalingEvent::ObservedPublicIp(ip)).await;
+                if let Some(observation) = observed {
+                    let _ = event_tx.send(SignalingEvent::UdpProbeResult(observation)).await;
                 }
             }
             cmd = cmd_rx.recv() => {
@@ -814,11 +941,11 @@ async fn run_single_connection(
     }
 }
 
-async fn probe_udp_echo(host: &str, port: u16) -> Option<SocketAddr> {
+async fn probe_udp_echo(host: &str, port: u16) -> Option<UdpProbeObservation> {
     let mut addrs = match lookup_host((host, port)).await {
         Ok(addrs) => addrs,
         Err(err) => {
-            tracing::debug!(%err, %host, port, "UDP echo host lookup failed");
+            tracing::warn!(%err, %host, port, "UDP echo host lookup failed");
             return None;
         }
     };
@@ -830,19 +957,26 @@ async fn probe_udp_echo(host: &str, port: u16) -> Option<SocketAddr> {
     let socket = match UdpSocket::bind(bind_addr).await {
         Ok(socket) => socket,
         Err(err) => {
-            tracing::debug!(%err, bind_addr, "Failed to bind UDP echo probe socket");
+            tracing::warn!(%err, bind_addr, "Failed to bind UDP echo probe socket");
+            return None;
+        }
+    };
+    let local_port = match socket.local_addr() {
+        Ok(addr) => addr.port(),
+        Err(err) => {
+            tracing::warn!(%err, "Failed to inspect local UDP echo probe port");
             return None;
         }
     };
     let mut nonce = [0u8; 12];
     if let Err(err) = getrandom::fill(&mut nonce) {
-        tracing::debug!(%err, "Failed to generate UDP probe nonce");
+        tracing::warn!(%err, "Failed to generate UDP probe nonce");
         return None;
     }
 
     let probe = encode_udp_probe(nonce);
     if let Err(err) = socket.send_to(&probe, target).await {
-        tracing::debug!(%err, %target, "Failed to send UDP echo probe");
+        tracing::warn!(%err, %target, "Failed to send UDP echo probe");
         return None;
     }
 
@@ -851,19 +985,31 @@ async fn probe_udp_echo(host: &str, port: u16) -> Option<SocketAddr> {
     let len = match recv_res {
         Ok(Ok((len, _))) => len,
         Ok(Err(err)) => {
-            tracing::debug!(%err, %target, "UDP echo probe receive error");
+            tracing::warn!(%err, %target, "UDP echo probe receive error");
             return None;
         }
         Err(_) => {
-            tracing::debug!(%target, "UDP echo probe timed out");
+            tracing::warn!(%target, "UDP echo probe timed out");
             return None;
         }
     };
-    let decoded = decode_udp_echo(&buf[..len], nonce);
-    if decoded.is_none() {
-        tracing::debug!(%target, len, "UDP echo probe returned invalid payload");
-    }
-    decoded
+    let Some(observed_addr) = decode_udp_echo(&buf[..len], nonce) else {
+        tracing::warn!(%target, len, "UDP echo probe returned invalid payload");
+        return None;
+    };
+    let port_preserved = observed_addr.port() == local_port;
+    // При несовпадении портов NAT переназначает внешний порт (признак port-rewriting / Symmetric NAT или CGNAT).
+    tracing::info!(
+        local_port,
+        %observed_addr,
+        port_preserved,
+        "UDP echo probe completed"
+    );
+    Some(UdpProbeObservation {
+        observed_addr,
+        local_port,
+        port_preserved,
+    })
 }
 
 #[cfg(test)]
@@ -885,8 +1031,9 @@ mod tests {
         let built = build_candidates_list(
             local,
             &[relay],
+            Some(IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34))),
+            &[],
             &[tcp_lan, quic_lan, unspec],
-            Some(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 77))),
         );
 
         assert!(!built.is_empty());
@@ -894,7 +1041,67 @@ mod tests {
         assert!(built.iter().all(|c| !c.contains("p2p-circuit")));
         assert!(built.iter().all(|c| !c.contains("0.0.0.0")));
         // Наблюдаемый публичный QUIC адрес должен стоять перед локальными и TCP.
-        assert_eq!(built[0], "/ip4/198.51.100.77/udp/5002/quic-v1");
+        assert_eq!(built[0], "/ip4/93.184.216.34/udp/5002/quic-v1");
+        Ok(())
+    }
+
+    /// Проверяет, что подтверждённые публичные адреса идут выше синтезированных, а неподтверждённые не вытесняют их.
+    #[test]
+    fn prioritizes_confirmed_public_over_observed_and_unconfirmed_candidates()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let local = Keypair::generate_ed25519().public().to_peer_id();
+        let confirmed_upnp: Multiaddr = "/ip4/1.1.1.1/udp/6001/quic-v1".parse()?;
+        let unconfirmed_public: Multiaddr = "/ip4/8.8.4.4/tcp/6002".parse()?;
+        let private_ext: Multiaddr = "/ip4/192.168.1.99/tcp/6003".parse()?;
+        let quic_lan: Multiaddr = "/ip4/192.168.1.5/udp/5002/quic-v1".parse()?;
+        let tcp_lan: Multiaddr = "/ip4/192.168.1.5/tcp/5001".parse()?;
+
+        let built = build_candidates_list(
+            local,
+            &[private_ext, confirmed_upnp],
+            Some(IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34))),
+            &[unconfirmed_public],
+            &[tcp_lan, quic_lan],
+        );
+
+        assert_eq!(built[0], "/ip4/1.1.1.1/udp/6001/quic-v1");
+        assert_eq!(built[1], "/ip4/93.184.216.34/udp/5002/quic-v1");
+        assert_eq!(built[2], "/ip4/93.184.216.34/tcp/5001");
+        assert_eq!(built[3], "/ip4/8.8.4.4/tcp/6002");
+        assert_eq!(built[4], "/ip4/192.168.1.99/tcp/6003");
+        Ok(())
+    }
+
+    /// Проверяет классификацию публичных и непубличных IPv4/IPv6 адресов.
+    #[test]
+    fn classifies_public_and_non_public_ips() {
+        assert!(!is_public_ip(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 10))));
+        assert!(is_public_ip(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8))));
+        assert!(!is_public_ip(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 10))));
+        assert!(!is_public_ip(IpAddr::V4(Ipv4Addr::new(100, 64, 1, 2))));
+        assert!(!is_public_ip(IpAddr::V4(Ipv4Addr::new(26, 1, 2, 3))));
+        assert!(!is_public_ip(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1))));
+    }
+
+    /// Проверяет распознавание TUN-адаптера (`198.18.0.0/15`) без ложных срабатываний на LAN/CGNAT/Radmin.
+    #[test]
+    fn detects_tun_adapter_addresses_without_false_positives()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let lan: Multiaddr = "/ip4/192.168.1.10/tcp/5001".parse()?;
+        let loopback: Multiaddr = "/ip4/127.0.0.1/tcp/5001".parse()?;
+        let cgnat: Multiaddr = "/ip4/100.64.0.5/udp/5002/quic-v1".parse()?;
+        let radmin: Multiaddr = "/ip4/26.1.2.3/tcp/5001".parse()?;
+        let public: Multiaddr = "/ip4/8.8.8.8/tcp/5001".parse()?;
+        let tun_a: Multiaddr = "/ip4/198.18.0.1/tcp/5001".parse()?;
+        let tun_b: Multiaddr = "/ip4/198.19.255.10/udp/5002/quic-v1".parse()?;
+
+        assert!(
+            [lan, loopback, cgnat, radmin, public]
+                .iter()
+                .all(|a| !is_tun_multiaddr(a))
+        );
+        assert!(is_tun_multiaddr(&tun_a));
+        assert!(is_tun_multiaddr(&tun_b));
         Ok(())
     }
 
@@ -957,7 +1164,7 @@ mod tests {
                 .ok_or("event channel closed before registration")?;
             match evt {
                 SignalingEvent::StatusChanged(SignalingStatus::Registered { .. }) => break,
-                SignalingEvent::ObservedPublicIp(_) => continue,
+                SignalingEvent::ObservedPublicIp(_) | SignalingEvent::UdpProbeResult(_) => continue,
                 other => {
                     return Err(
                         format!("unexpected signaling event before reconnect: {other:?}").into(),

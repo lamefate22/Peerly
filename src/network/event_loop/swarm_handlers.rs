@@ -31,14 +31,25 @@ impl CoreState {
                 let full_address = address.with(Protocol::P2p(*self.swarm.local_peer_id()));
                 tracing::info!(address = %full_address, "Listening on address");
                 if !self.listen_addresses.contains(&full_address) {
+                    if !self.tun_detected && signaling::is_tun_multiaddr(&full_address) {
+                        self.tun_detected = true;
+                        tracing::warn!(
+                            address = %full_address,
+                            "Detected TUN VPN interface (198.18.0.0/15); direct internet P2P may fail unless Peerly is excluded from VPN"
+                        );
+                    }
                     self.listen_addresses.push(full_address);
                     self.push_signaling_candidates();
                     self.publish_snapshot();
                 }
             }
-            SwarmEvent::ExternalAddrConfirmed { address }
-            | SwarmEvent::NewExternalAddrCandidate { address } => {
-                self.add_external_candidate(address);
+            SwarmEvent::ExternalAddrConfirmed { address } => {
+                tracing::info!(%address, "External address confirmed");
+                self.add_confirmed_external_addr(address);
+            }
+            SwarmEvent::NewExternalAddrCandidate { address } => {
+                tracing::info!(%address, "New external address candidate discovered");
+                self.add_candidate_external_addr(address);
             }
             SwarmEvent::ConnectionEstablished {
                 peer_id, endpoint, ..
@@ -141,23 +152,38 @@ impl CoreState {
                     external_addr,
                 } => {
                     tracing::info!(%local_addr, %external_addr, "UPnP mapped external address");
-                    self.add_external_candidate(external_addr);
+                    self.add_confirmed_external_addr(external_addr);
                 }
                 upnp::Event::ExpiredExternalAddr {
                     local_addr,
                     external_addr,
                 } => {
-                    tracing::debug!(%local_addr, %external_addr, "UPnP external address expired");
-                    self.external_addresses.retain(|a| a != &external_addr);
+                    tracing::info!(%local_addr, %external_addr, "UPnP external address expired");
+                    self.confirmed_external_addresses
+                        .retain(|a| a != &external_addr);
+                    self.recompute_nat_status();
                     self.push_signaling_candidates();
+                    self.publish_snapshot();
                 }
                 upnp::Event::GatewayNotFound => {
-                    tracing::debug!("UPnP IGD gateway not found");
+                    tracing::info!(
+                        "UPnP IGD gateway not found (manual port forwarding or NAT punch required)"
+                    );
                 }
                 upnp::Event::NonRoutableGateway => {
-                    tracing::debug!("UPnP gateway has non-routable external address");
+                    tracing::warn!(
+                        "UPnP gateway has non-routable external address (possible double NAT / CGNAT)"
+                    );
                 }
             },
+            PeerlyBehaviourEvent::Identify(identify::Event::Received { peer_id, info, .. }) => {
+                tracing::info!(
+                    %peer_id,
+                    observed_addr = %info.observed_addr,
+                    listen_addrs = info.listen_addrs.len(),
+                    "Identify info received"
+                );
+            }
             PeerlyBehaviourEvent::Identify(_) => {}
             PeerlyBehaviourEvent::Messages(msg_event) => self.handle_message_event(msg_event),
         }

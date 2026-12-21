@@ -11,6 +11,7 @@ use libp2p::{Multiaddr, PeerId};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{HashMap, HashSet},
+    net::IpAddr,
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -86,6 +87,20 @@ pub enum SignalingStatus {
     Connecting,
     Registered { code: String, encrypted: bool },
     Unavailable(String),
+}
+
+/// Оценка типа NAT и внешней достижимости текущего узла.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum NatStatus {
+    /// Внешний адрес ещё не определялся (нет UPnP и нет ответа от signaling).
+    #[default]
+    Unknown,
+    /// Подтверждён прямой внешний адрес (UPnP или `ExternalAddrConfirmed`).
+    DirectExternal,
+    /// UDP-зонд показал сохранение номера порта (Cone / port-preserving NAT).
+    PortPreserving,
+    /// UDP-зонд показал переназначение внешнего порта (возможен Symmetric NAT / CGNAT).
+    PortRewriting,
 }
 
 /// Источник обнаружения или подключения пира.
@@ -179,6 +194,9 @@ pub struct TransferStatusView {
 pub struct AppSnapshot {
     pub local_peer_id: PeerId,
     pub listen_addresses: Vec<Multiaddr>,
+    pub external_addresses: Vec<Multiaddr>,
+    pub observed_public_ip: Option<IpAddr>,
+    pub nat_status: NatStatus,
     pub peers: Vec<PeerInfo>,
     pub pending_offer: Option<PendingOfferView>,
     pub active_transfer: Option<TransferStatusView>,
@@ -190,6 +208,7 @@ pub struct AppSnapshot {
     pub last_notice_seq: u64,
     pub settings_save_seq: u64,
     pub last_notice_critical: bool,
+    pub tun_detected: bool,
 }
 
 impl AppSnapshot {
@@ -198,6 +217,9 @@ impl AppSnapshot {
         Self {
             local_peer_id,
             listen_addresses: Vec::new(),
+            external_addresses: Vec::new(),
+            observed_public_ip: None,
+            nat_status: NatStatus::Unknown,
             peers: Vec::new(),
             pending_offer: None,
             active_transfer: None,
@@ -209,6 +231,7 @@ impl AppSnapshot {
             last_notice_seq: 0,
             settings_save_seq: 0,
             last_notice_critical: false,
+            tun_detected: false,
         }
     }
 
