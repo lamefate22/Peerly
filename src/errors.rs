@@ -148,12 +148,6 @@ pub enum FileSystem {
         #[source]
         source: io::Error,
     },
-    #[error("Failed to rename file in {}: {source}.", .path.display())]
-    Rename {
-        path: PathBuf,
-        #[source]
-        source: io::Error,
-    },
     #[error("Failed to read metadata of {}: {source}.", .path.display())]
     Metadata {
         path: PathBuf,

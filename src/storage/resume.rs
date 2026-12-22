@@ -1,11 +1,11 @@
 //! Метаданные `.peerly_meta` и планирование докачки / пропуска уже проверенных файлов.
 
+use crate::core::toml::config::save_toml_atomic;
 use crate::errors::{FileSystem, PeerlyError, Storage};
 use crate::storage::hasher::compute_file_hash_with_buf;
 use crate::storage::manifest::resolve_destination_path;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
-use tokio::io::AsyncWriteExt;
 
 /// Сериализуемый файл прогресса недокачанного файла (`.peerly_meta`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -33,55 +33,18 @@ pub fn meta_path_for(dest_path: &Path) -> PathBuf {
     dest_path.with_added_extension("peerly_meta")
 }
 
-/// Атомарно сохраняет `.peerly_meta` в TOML-формате (временный файл + `flush` + `rename`).
+/// Атомарно сохраняет `.peerly_meta` в TOML-формате (UUID-временный файл + `sync_all` + `rename`).
 pub async fn save_partial_meta(
     meta_path: &Path,
     meta: &PartialTransferMeta,
 ) -> Result<(), PeerlyError> {
-    let encoded = toml::to_string(meta).map_err(|err| FileSystem::Write {
-        path: meta_path.to_path_buf(),
-        source: std::io::Error::other(err),
-    })?;
-    let temp_path = meta_path.with_added_extension("tmp");
-    let mut temp_file = tokio::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .open(&temp_path)
-        .await
-        .map_err(|source| FileSystem::Write {
-            path: temp_path.clone(),
-            source,
-        })?;
-    if let Err(source) = temp_file.write_all(encoded.as_bytes()).await {
-        drop(temp_file);
-        let _ = tokio::fs::remove_file(&temp_path).await;
-        return Err(FileSystem::Write {
-            path: temp_path,
-            source,
-        }
-        .into());
-    }
-    if let Err(source) = temp_file.flush().await {
-        drop(temp_file);
-        let _ = tokio::fs::remove_file(&temp_path).await;
-        return Err(FileSystem::Write {
-            path: temp_path,
-            source,
-        }
-        .into());
-    }
-    drop(temp_file);
-
-    if let Err(source) = tokio::fs::rename(&temp_path, meta_path).await {
-        let _ = tokio::fs::remove_file(&temp_path).await;
-        return Err(FileSystem::Rename {
+    save_toml_atomic(meta_path, meta).await.map_err(|err| {
+        FileSystem::Write {
             path: meta_path.to_path_buf(),
-            source,
+            source: std::io::Error::other(err),
         }
-        .into());
-    }
-    Ok(())
+        .into()
+    })
 }
 
 /// Удаляет `.peerly_meta`, если он существует.
@@ -182,6 +145,18 @@ fn inspect_partial_pair_blocking(
     if chunk_size == 0 {
         return FileResumeState::Fresh;
     }
+    let meta_stat = match std::fs::symlink_metadata(meta_path) {
+        Ok(m) => m,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return FileResumeState::Fresh,
+        Err(err) => {
+            tracing::warn!(%err, path = %meta_path.display(), "Failed to stat .peerly_meta; restarting file");
+            return FileResumeState::Fresh;
+        }
+    };
+    if meta_stat.file_type().is_symlink() || !meta_stat.is_file() {
+        tracing::warn!(path = %meta_path.display(), "Ignoring symlink or non-regular .peerly_meta");
+        return FileResumeState::Fresh;
+    }
     let meta_text = match std::fs::read_to_string(meta_path) {
         Ok(text) => text,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return FileResumeState::Fresh,
@@ -209,7 +184,7 @@ fn inspect_partial_pair_blocking(
         return FileResumeState::Fresh;
     }
 
-    let part_meta = match std::fs::metadata(part_path) {
+    let part_meta = match std::fs::symlink_metadata(part_path) {
         Ok(m) => m,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return FileResumeState::Fresh,
         Err(err) => {
@@ -217,7 +192,8 @@ fn inspect_partial_pair_blocking(
             return FileResumeState::Fresh;
         }
     };
-    if !part_meta.is_file() {
+    if part_meta.file_type().is_symlink() || !part_meta.is_file() {
+        tracing::warn!(path = %part_path.display(), "Ignoring symlink or non-regular .peerly_part");
         return FileResumeState::Fresh;
     }
 

@@ -621,6 +621,13 @@ mod tests {
             huge_limit.validate(),
             Err(ConfigError::InvalidHistoryLimit { .. })
         ));
+
+        let mut huge_chunk = Config::default();
+        huge_chunk.network.chunk_size = MAX_CONFIGURABLE_CHUNK_SIZE + 1;
+        assert!(matches!(
+            huge_chunk.validate(),
+            Err(ConfigError::InvalidChunkSize { .. })
+        ));
         Ok(())
     }
 }

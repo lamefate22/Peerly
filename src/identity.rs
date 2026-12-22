@@ -37,14 +37,17 @@ impl Identity {
             .map_err(Crypto::EncodeIdentity)?;
 
         // create_new(true) гарантирует отказ при уже существующем identity.key.
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&identity)
-            .map_err(|source| FileSystem::Write {
-                path: identity.clone(),
-                source,
-            })?;
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts.open(&identity).map_err(|source| FileSystem::Write {
+            path: identity.clone(),
+            source,
+        })?;
 
         if let Err(source) = file
             .write_all(&keypair_proto)
@@ -106,8 +109,19 @@ mod tests {
         let second = Identity::new(&dir.path);
         assert!(matches!(
             second,
-            Err(PeerlyError::FileSystem(FileSystem::Write { .. }))
+            Err(PeerlyError::FileSystem(FileSystem::Write { ref source, .. }))
+                if source.kind() == std::io::ErrorKind::AlreadyExists
         ));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(dir.path.join(IDENTITY_PATH))?
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600);
+        }
 
         let loaded = Identity::get(&dir.path)?;
         assert_eq!(first.peer_id(), loaded.peer_id());

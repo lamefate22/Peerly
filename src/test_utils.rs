@@ -33,6 +33,11 @@ impl Drop for TestFile {
         let _ = std::fs::remove_file(&self.path);
         let _ = std::fs::remove_file(self.path.with_added_extension("peerly_part"));
         let _ = std::fs::remove_file(self.path.with_added_extension("peerly_meta"));
+        let _ = std::fs::remove_file(
+            self.path
+                .with_added_extension("peerly_meta")
+                .with_added_extension("tmp"),
+        );
     }
 }
 

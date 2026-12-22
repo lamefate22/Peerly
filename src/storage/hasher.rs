@@ -87,4 +87,22 @@ mod tests {
         );
         Ok(())
     }
+
+    /// Проверяет многоитерационное хэширование файла крупнее буфера 64 KiB и ошибку отсутствующего файла.
+    #[tokio::test]
+    async fn hashes_large_file_and_reports_missing_file() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let data = vec![0x5Au8; 150 * 1024];
+        let file = TestFile::with_contents(&data)?;
+        let expected = *blake3::hash(&data).as_bytes();
+        assert_eq!(compute_file_hash(&file.path).await?, expected);
+
+        let missing = TestFile::empty();
+        let err = compute_file_hash(&missing.path).await;
+        assert!(matches!(
+            err,
+            Err(PeerlyError::FileSystem(FileSystem::Read { .. }))
+        ));
+        Ok(())
+    }
 }

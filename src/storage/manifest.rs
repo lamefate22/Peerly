@@ -68,8 +68,8 @@ pub fn validate_file_name(name: &str) -> Result<&str, PeerlyError> {
         }
     }
 
-    // На Windows имена вида `CON.txt` или `nul` интерпретируются системой как устройства.
-    let stem = name.split('.').next().unwrap_or(name);
+    // На Windows имена вида `CON.txt`, `CON .txt` или `nul` интерпретируются системой как устройства.
+    let stem = name.split('.').next().unwrap_or(name).trim_end();
     if WINDOWS_RESERVED_NAMES
         .iter()
         .any(|reserved| stem.eq_ignore_ascii_case(reserved))
@@ -144,11 +144,12 @@ pub fn compute_manifest_hash<'a>(
 
 /// Собирает файлы и вложенные папки из выбранных путей, проверяет пути и вычисляет BLAKE3-хэши.
 pub async fn collect_and_hash_sources(paths: Vec<PathBuf>) -> Result<PreparedBatch, PeerlyError> {
+    let fallback_path = paths.first().cloned().unwrap_or_default();
     tokio::task::spawn_blocking(move || collect_and_hash_sources_blocking(&paths))
         .await
         .map_err(|err| {
             PeerlyError::from(FileSystem::Read {
-                path: PathBuf::new(),
+                path: fallback_path,
                 source: std::io::Error::other(err),
             })
         })?
@@ -475,5 +476,12 @@ mod tests {
             assert_eq!(batch.entries[0].relative_path, "Pack/real.txt");
         }
         Ok(())
+    }
+
+    /// Проверяет отклонение зарезервированного имени Windows с завершающими пробелами перед точкой (`CON .txt`).
+    #[test]
+    fn rejects_windows_reserved_name_with_trailing_space() {
+        assert!(validate_file_name("CON .txt").is_err());
+        assert!(validate_file_name("nul .log").is_err());
     }
 }

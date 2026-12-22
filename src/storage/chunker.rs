@@ -179,21 +179,45 @@ impl ChunkFile {
         self.prepare_temp_mode(true).await
     }
 
+    /// Отклоняет существующую символическую ссылку для временного файла `.peerly_part`.
+    async fn ensure_temp_not_symlink(&self) -> Result<(), PeerlyError> {
+        match tokio::fs::symlink_metadata(&self.temp_path).await {
+            Ok(meta) if meta.file_type().is_symlink() => Err(FileSystem::Write {
+                path: self.temp_path.clone(),
+                source: io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "refusing to follow symlink for .peerly_part",
+                ),
+            }
+            .into()),
+            Ok(_) => Ok(()),
+            Err(source) if source.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(source) => Err(FileSystem::Metadata {
+                path: self.temp_path.clone(),
+                source,
+            }
+            .into()),
+        }
+    }
+
     /// Подготавливает `.peerly_part`: с нуля (`truncate = true`) либо для докачки (`truncate = false`).
     pub async fn prepare_temp_mode(&self, truncate: bool) -> Result<(), PeerlyError> {
-        let exists =
-            tokio::fs::try_exists(&self.path)
-                .await
-                .map_err(|source| FileSystem::Metadata {
+        // symlink_metadata не следует по симлинкам и отлавливает в том числе висячие ссылки.
+        match tokio::fs::symlink_metadata(&self.path).await {
+            Ok(_) => {
+                return Err(Storage::DestinationExists {
+                    path: self.path.clone(),
+                }
+                .into());
+            }
+            Err(source) if source.kind() == io::ErrorKind::NotFound => {}
+            Err(source) => {
+                return Err(FileSystem::Metadata {
                     path: self.path.clone(),
                     source,
-                })?;
-
-        if exists {
-            return Err(Storage::DestinationExists {
-                path: self.path.clone(),
+                }
+                .into());
             }
-            .into());
         }
 
         // Создаём недостающие вложенные каталоги (актуально при передаче дерева папок).
@@ -215,6 +239,7 @@ impl ChunkFile {
         if truncate {
             remove_partial_meta(&self.meta_path).await?;
         }
+        self.ensure_temp_not_symlink().await?;
 
         let mut file = OpenOptions::new()
             .write(true)
@@ -277,6 +302,7 @@ impl ChunkFile {
         let file = match guard.as_mut() {
             Some(file) => file,
             None => {
+                self.ensure_temp_not_symlink().await?;
                 let opened = OpenOptions::new()
                     .write(true)
                     .create(true)
@@ -346,7 +372,12 @@ impl ChunkFile {
         }
 
         self.publish_without_overwrite().await?;
-        remove_partial_meta(&self.meta_path).await
+        // Файл назначения уже атомарно опубликован; ошибка очистки .peerly_meta не должна
+        // превращать успешную загрузку в ошибку для вызывающего кода.
+        if let Err(err) = remove_partial_meta(&self.meta_path).await {
+            tracing::warn!(%err, path = %self.meta_path.display(), "Failed to remove .peerly_meta after publish");
+        }
+        Ok(())
     }
 
     /// Сбрасывает буферы и закрывает дескрипторы файлов, сохраняя `.peerly_part` и `.peerly_meta` на диске.
@@ -380,12 +411,10 @@ impl ChunkFile {
         // hard_link атомарно завершается ошибкой AlreadyExists, если целевой путь уже занят.
         match tokio::fs::hard_link(&self.temp_path, &self.path).await {
             Ok(()) => {
-                tokio::fs::remove_file(&self.temp_path)
-                    .await
-                    .map_err(|source| FileSystem::Remove {
-                        path: self.temp_path.clone(),
-                        source,
-                    })?;
+                // Основной файл уже опубликован через hard_link; сбой удаления .peerly_part только логируем.
+                if let Err(err) = tokio::fs::remove_file(&self.temp_path).await {
+                    tracing::warn!(%err, path = %self.temp_path.display(), "Failed to remove .peerly_part after publish");
+                }
                 Ok(())
             }
             Err(source) if source.kind() == io::ErrorKind::AlreadyExists => {
