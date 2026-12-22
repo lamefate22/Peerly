@@ -10,9 +10,10 @@
 - **Цель продукта:** прямая P2P-передача файлов (LAN через mDNS, затем интернет через signaling-координацию без передачи файловых данных через сервер). См. [DECISION.md](DECISION.md) и [ROADMAP.md](ROADMAP.md).
 - **Стек:**
   - Язык: Rust (`edition = "2024"`).
-  - Сеть и криптография: `libp2p` (`0.57.1` — `tcp`, `quic`, `noise`, `yamux`, `mdns`, `upnp`, `identify`, `request-response`, `cbor`), `blake3`.
+  - Сеть и криптография: `libp2p` (`0.57.1` — `tcp`, `quic`, `noise`, `yamux`, `mdns`, `identify`, `request-response`, `cbor`, `kad` как задел; патч совместимости `patches/libp2p-swarm`), `igd-next` (`0.18.0`, `aio_tokio`), `tokio-tungstenite` (`0.30`), `rustls` (`aws_lc_rs`), `blake3`.
+  - Вспомогательные крейты workspace: `signaling-proto` (протокол v2), `peerly-signaling` (регистратор WebSocket + UDP-echo), `docker/Dockerfile.linux` (локальная Linux-сборка).
   - Async и сериализация: `tokio`, `serde`, `toml`, `uuid`, `thiserror`, `tracing`.
-  - GUI: **GPUI + GPUI-Kit** (`longbridge/gpui-kit`).
+  - GUI: **GPUI + GPUI-Kit** (`longbridge/gpui-kit` `1.1.0`).
 - **Жёсткие запреты (нарушение недопустимо):**
   - [ ] **Чистота кода превыше всего:** код обязан быть аккуратным, читаемым и без костылей, мёртвого кода или небрежных заглушек.
   - [ ] **Запрет `unsafe`:** не использовать `unsafe`-блоки и `unsafe`-трейты нигде в проекте (в корнях крейтов закреплять `#![forbid(unsafe_code)]`).

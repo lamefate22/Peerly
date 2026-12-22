@@ -22,7 +22,6 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     libegl-dev \
     libfontconfig1-dev \
     libfreetype-dev \
-    libssl-dev \
     libvulkan-dev \
     libwayland-dev \
     libx11-dev \
