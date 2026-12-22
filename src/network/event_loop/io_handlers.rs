@@ -613,14 +613,20 @@ impl CoreState {
                 {
                     self.set_critical_notice(format!("Dial failed: {err}"));
                 }
-                if (data.saved.network.signaling_url != prev_sig_url
-                    || data.saved.network.allow_insecure_ws != prev_allow_insecure)
-                    && let Err(err) = self.signaling_tx.try_send(SignalingCommand::Configure {
+                if data.saved.network.signaling_url != prev_sig_url
+                    || data.saved.network.allow_insecure_ws != prev_allow_insecure
+                {
+                    // Сбрасываем сетевые наблюдения от прежнего signaling-сервера.
+                    self.observed_public_ip = None;
+                    self.udp_port_preserved = None;
+                    self.recompute_nat_status();
+                    self.push_signaling_candidates();
+                    if let Err(err) = self.signaling_tx.try_send(SignalingCommand::Configure {
                         url: data.saved.network.signaling_url,
                         allow_insecure_ws: data.saved.network.allow_insecure_ws,
-                    })
-                {
-                    tracing::warn!(%err, "Failed to deliver signaling configuration update");
+                    }) {
+                        tracing::warn!(%err, "Failed to deliver signaling configuration update");
+                    }
                 }
             }
             Err(reason) => {

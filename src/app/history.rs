@@ -129,6 +129,11 @@ pub async fn load_history(
     Ok(doc.entries)
 }
 
+#[derive(Serialize)]
+struct HistoryDocumentRef<'a> {
+    entries: &'a [TransferHistoryEntry],
+}
+
 /// Атомарно сохраняет журнал передач в TOML-файл с учётом настроенного лимита.
 pub async fn save_history(
     path: &Path,
@@ -140,9 +145,7 @@ pub async fn save_history(
     } else {
         entries
     };
-    let doc = HistoryDocument {
-        entries: capped.to_vec(),
-    };
+    let doc = HistoryDocumentRef { entries: capped };
     save_toml_atomic(path, &doc).await
 }
 
@@ -256,5 +259,14 @@ direction = "incoming"
             Err(ConfigError::Parse { .. })
         ));
         Ok(())
+    }
+
+    /// Проверяет форматирование дат в високосный год (`29 февраля`) и на границе года (`31 декабря`).
+    #[test]
+    fn formats_leap_day_and_year_end_timestamps() {
+        // 2024-02-29 12:34:00 UTC
+        assert_eq!(format_utc_timestamp(1_709_210_040), "29.02.2024 12:34 UTC");
+        // 2023-12-31 23:59:00 UTC
+        assert_eq!(format_utc_timestamp(1_704_067_140), "31.12.2023 23:59 UTC");
     }
 }

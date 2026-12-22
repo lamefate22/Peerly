@@ -10,7 +10,8 @@ clap = { version = "4.6.10", features = ["derive", "env"] }
 tokio = { version = "1.54.2", features = ["full"] }
 signaling-proto = { path = "../signaling-proto" }
 uuid = { version = "1.29", features = ["v4"] }
-tracing-subscriber = "0.3.24"
+tracing-subscriber = { version = "0.3.24", features = ["env-filter"] }
+libp2p-identity = { version = "0.3.1", features = ["ed25519", "peerid"] }
 tokio-tungstenite = "0.30"
 rustls-pki-types = "1.15"
 tokio-rustls = "0.26.6"

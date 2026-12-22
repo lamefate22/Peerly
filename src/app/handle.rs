@@ -7,11 +7,10 @@ use crate::core::toml::config::{
 };
 use crate::errors::{App, PeerlyError};
 use crate::network::peer_catalog::PeerCatalog;
-use libp2p::{Multiaddr, PeerId};
+use libp2p::{Multiaddr, PeerId, multiaddr::Protocol};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{HashMap, HashSet},
-    net::IpAddr,
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -195,8 +194,6 @@ pub struct AppSnapshot {
     pub local_peer_id: PeerId,
     pub listen_addresses: Vec<Multiaddr>,
     pub external_addresses: Vec<Multiaddr>,
-    pub observed_public_ip: Option<IpAddr>,
-    pub nat_status: NatStatus,
     pub peers: Vec<PeerInfo>,
     pub pending_offer: Option<PendingOfferView>,
     pub active_transfer: Option<TransferStatusView>,
@@ -207,6 +204,7 @@ pub struct AppSnapshot {
     pub last_notice: Option<String>,
     pub last_notice_seq: u64,
     pub settings_save_seq: u64,
+    pub nat_status: NatStatus,
     pub last_notice_critical: bool,
     pub tun_detected: bool,
 }
@@ -218,7 +216,6 @@ impl AppSnapshot {
             local_peer_id,
             listen_addresses: Vec::new(),
             external_addresses: Vec::new(),
-            observed_public_ip: None,
             nat_status: NatStatus::Unknown,
             peers: Vec::new(),
             pending_offer: None,
@@ -333,12 +330,29 @@ pub fn resolve_effective_download_dir(config: &Config, app_dir: &Path) -> PathBu
     }
 }
 
-/// Проверяет, что адрес прямой без relay (`p2p-circuit`), и извлекает конечный `PeerId`.
+/// Проверяет, что адрес прямой без relay (`p2p-circuit`), с валидным хостом, и извлекает конечный `PeerId`.
 pub fn validate_and_extract_peer_id(address: &Multiaddr) -> Result<PeerId, PeerlyError> {
     if has_relay_component(address) {
         return Err(App::InvalidPeerAddress {
             address: address.to_string(),
             reason: "relay addresses are not supported; use a direct peer address".into(),
+        }
+        .into());
+    }
+
+    let first = address.iter().next();
+    let has_valid_host = match first {
+        Some(Protocol::Ip4(ip)) => !ip.is_unspecified(),
+        Some(Protocol::Ip6(ip)) => !ip.is_unspecified(),
+        Some(Protocol::Dns(_) | Protocol::Dns4(_) | Protocol::Dns6(_) | Protocol::Dnsaddr(_)) => {
+            true
+        }
+        _ => false,
+    };
+    if !has_valid_host {
+        return Err(App::InvalidPeerAddress {
+            address: address.to_string(),
+            reason: "peer address must start with a routable IP or DNS transport".into(),
         }
         .into());
     }

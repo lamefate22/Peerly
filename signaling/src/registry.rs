@@ -4,7 +4,7 @@ use signaling_proto::{
     CODE_LENGTH, SIGNALING_PROTOCOL_VERSION, ServerMessage, SignalingErrorCode, encode_code,
     normalize_code, validate_candidates, validate_identifier,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::net::IpAddr;
 use std::time::Duration;
 use tokio::sync::mpsc;
@@ -83,6 +83,7 @@ pub struct Registrar {
     by_code: HashMap<String, u64>,
     by_peer_id: HashMap<String, u64>,
     failed_lookups: HashMap<IpAddr, LookupAttemptBucket>,
+    failed_lookup_order: VecDeque<(Instant, IpAddr)>,
 }
 
 impl Registrar {
@@ -94,6 +95,7 @@ impl Registrar {
             by_code: HashMap::new(),
             by_peer_id: HashMap::new(),
             failed_lookups: HashMap::new(),
+            failed_lookup_order: VecDeque::new(),
         }
     }
 
@@ -473,16 +475,19 @@ impl Registrar {
             return;
         }
         let window = self.config.lookup_window;
-        self.failed_lookups
-            .retain(|_, bucket| now.saturating_duration_since(bucket.window_start) <= window);
-        if self.failed_lookups.len() >= MAX_FAILED_LOOKUP_ENTRIES
-            && let Some(&oldest_ip) = self
+        while let Some(&(ts, front_ip)) = self.failed_lookup_order.front() {
+            let expired = now.saturating_duration_since(ts) > window;
+            if !expired && self.failed_lookups.len() < MAX_FAILED_LOOKUP_ENTRIES {
+                break;
+            }
+            self.failed_lookup_order.pop_front();
+            if self
                 .failed_lookups
-                .iter()
-                .min_by_key(|(_, bucket)| bucket.window_start)
-                .map(|(addr, _)| addr)
-        {
-            self.failed_lookups.remove(&oldest_ip);
+                .get(&front_ip)
+                .is_some_and(|bucket| bucket.window_start == ts)
+            {
+                self.failed_lookups.remove(&front_ip);
+            }
         }
     }
 
@@ -502,6 +507,7 @@ impl Registrar {
                         total_lookups: 1,
                     },
                 );
+                self.failed_lookup_order.push_back((now, ip));
             }
         }
     }
@@ -522,6 +528,7 @@ impl Registrar {
                         total_lookups: 1,
                     },
                 );
+                self.failed_lookup_order.push_back((now, ip));
             }
         }
     }

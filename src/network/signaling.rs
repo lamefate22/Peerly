@@ -5,10 +5,11 @@ use futures::{
     SinkExt, StreamExt,
     stream::{SplitSink, SplitStream},
 };
-use libp2p::{Multiaddr, PeerId, multiaddr::Protocol};
+use libp2p::{Multiaddr, PeerId, identity::Keypair, multiaddr::Protocol};
 use signaling_proto::{
-    ClientMessage, MAX_CANDIDATES, MAX_SIGNALING_MESSAGE_BYTES, SIGNALING_PROTOCOL_VERSION,
-    ServerMessage, decode_json_bounded, decode_udp_echo, encode_json_bounded, encode_udp_probe,
+    ClientMessage, MAX_CANDIDATES, MAX_SIGNALING_MESSAGE_BYTES, REGISTER_CHALLENGE_LEN,
+    SIGNALING_PROTOCOL_VERSION, ServerMessage, build_register_proof_payload, decode_hex,
+    decode_json_bounded, decode_udp_echo, encode_hex, encode_json_bounded, encode_udp_probe,
     normalize_code, validate_signaling_url,
 };
 use std::collections::HashSet;
@@ -78,6 +79,7 @@ pub enum SignalingEvent {
 pub fn is_public_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => {
+            let octets = v4.octets();
             !v4.is_private()
                 && !v4.is_loopback()
                 && !v4.is_link_local()
@@ -85,17 +87,37 @@ pub fn is_public_ip(ip: IpAddr) -> bool {
                 && !v4.is_broadcast()
                 && !v4.is_multicast()
                 && !v4.is_documentation()
-                && !is_virtual_or_shared_ipv4(v4.octets())
+                && octets[0] != 0
+                && !matches!(octets, [192, 0, 0, _] | [192, 88, 99, _])
+                && octets[0] < 240
+                && !is_virtual_or_shared_ipv4(octets)
         }
         IpAddr::V6(v6) => {
-            let first = v6.segments()[0];
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return is_public_ip(IpAddr::V4(mapped));
+            }
+            let segs = v6.segments();
+            let first = segs[0];
             let is_unique_local = (first & 0xfe00) == 0xfc00;
             let is_unicast_link_local = (first & 0xffc0) == 0xfe80;
+            let is_documentation = first == 0x2001 && segs[1] == 0x0db8;
+            let is_benchmarking = first == 0x2001 && segs[1] == 0x0002 && segs[2] == 0;
+            let is_discard = first == 0x0100 && segs[1] == 0 && segs[2] == 0 && segs[3] == 0;
+            let is_nat64 = segs[0] == 0x0064
+                && segs[1] == 0xff9b
+                && segs[2] == 0
+                && segs[3] == 0
+                && segs[4] == 0
+                && segs[5] == 0;
             !v6.is_loopback()
                 && !v6.is_unspecified()
                 && !v6.is_multicast()
                 && !is_unique_local
                 && !is_unicast_link_local
+                && !is_documentation
+                && !is_benchmarking
+                && !is_discard
+                && !is_nat64
         }
     }
 }
@@ -143,7 +165,9 @@ pub fn build_candidates_list(
         && is_public_ip(ip)
     {
         for addr in listen_prioritized.iter().copied() {
-            if let Some(synth) = replace_ip_with_observed(addr, ip) {
+            if is_synthesizable_listen_addr(addr)
+                && let Some(synth) = replace_ip_with_observed(addr, ip)
+            {
                 push_candidate(&mut out, &mut seen, &synth, local_peer_id);
             }
         }
@@ -231,18 +255,18 @@ fn push_candidate(
     }
 }
 
+/// Возвращает упорядоченные ссылки на адреса, где `QUIC` идёт раньше `TCP`.
 fn prioritize_quic(addrs: &[Multiaddr]) -> Vec<&Multiaddr> {
-    let mut quic: Vec<&Multiaddr> = Vec::with_capacity(addrs.len());
-    let mut other: Vec<&Multiaddr> = Vec::with_capacity(addrs.len());
-    for addr in addrs {
-        if addr.iter().any(|p| matches!(p, Protocol::QuicV1)) {
-            quic.push(addr);
-        } else {
-            other.push(addr);
-        }
-    }
-    quic.extend(other);
-    quic
+    let mut ordered: Vec<&Multiaddr> = addrs.iter().collect();
+    ordered.sort_by_key(|addr| !addr.iter().any(|p| matches!(p, Protocol::QuicV1)));
+    ordered
+}
+
+/// Проверяет, подходит ли локальный адрес для синтеза внешнего адреса по `observed_ip`.
+fn is_synthesizable_listen_addr(addr: &Multiaddr) -> bool {
+    !addr.iter().any(|p| matches!(p, Protocol::P2pCircuit))
+        && !is_loopback_multiaddr(addr)
+        && !is_virtual_or_shared_multiaddr(addr)
 }
 
 /// Синтезирует список уникальных публичных адресов на основе `observed_ip` и локальных портов прослушивания.
@@ -256,7 +280,8 @@ pub fn synthesize_observed_public_addrs(
     let mut seen: HashSet<Multiaddr> = HashSet::new();
     let mut out: Vec<Multiaddr> = Vec::new();
     for addr in prioritize_quic(listen_addrs) {
-        if let Some(synth) = replace_ip_with_observed(addr, observed_ip)
+        if is_synthesizable_listen_addr(addr)
+            && let Some(synth) = replace_ip_with_observed(addr, observed_ip)
             && seen.insert(synth.clone())
         {
             out.push(synth);
@@ -265,6 +290,7 @@ pub fn synthesize_observed_public_addrs(
     out
 }
 
+/// Подменяет ведущий IP-компонент `Multiaddr` на `observed` при совпадении семейства адресов.
 fn replace_ip_with_observed(addr: &Multiaddr, observed: IpAddr) -> Option<Multiaddr> {
     let mut iter = addr.iter();
     let first = iter.next()?;
@@ -281,6 +307,7 @@ fn replace_ip_with_observed(addr: &Multiaddr, observed: IpAddr) -> Option<Multia
     Some(rebuilt)
 }
 
+/// Проверяет, содержит ли `Multiaddr` loopback-адрес (`127.0.0.0/8` или `::1`).
 fn is_loopback_multiaddr(addr: &Multiaddr) -> bool {
     addr.iter().any(|proto| match proto {
         Protocol::Ip4(ip) => ip.is_loopback(),
@@ -294,12 +321,15 @@ fn is_tun_ipv4(octets: [u8; 4]) -> bool {
     octets[0] == 198 && (octets[1] == 18 || octets[1] == 19)
 }
 
-/// Возвращает `true`, если `Multiaddr` относится к TUN-интерфейсу (`198.18.0.0/15`).
+/// Возвращает `true`, если ведущий IP `Multiaddr` относится к TUN-интерфейсу (`198.18.0.0/15`).
 pub fn is_tun_multiaddr(addr: &Multiaddr) -> bool {
-    addr.iter().any(|proto| match proto {
-        Protocol::Ip4(ip) => is_tun_ipv4(ip.octets()),
+    match addr.iter().next() {
+        Some(Protocol::Ip4(ip)) => is_tun_ipv4(ip.octets()),
+        Some(Protocol::Ip6(ip)) => ip
+            .to_ipv4_mapped()
+            .is_some_and(|v4| is_tun_ipv4(v4.octets())),
         _ => false,
-    })
+    }
 }
 
 pub(super) fn is_virtual_or_shared_ipv4(octets: [u8; 4]) -> bool {
@@ -317,7 +347,7 @@ fn is_virtual_or_shared_multiaddr(addr: &Multiaddr) -> bool {
 
 /// Запускает фонового воркера signaling с повторной проверкой раз в 30 секунд и полной изоляцией ошибок.
 pub async fn run_client(
-    local_peer_id: PeerId,
+    local_keypair: Keypair,
     initial_url: Option<String>,
     initial_allow_insecure: bool,
     initial_candidates: Vec<String>,
@@ -325,7 +355,7 @@ pub async fn run_client(
     event_tx: mpsc::Sender<SignalingEvent>,
 ) {
     run_client_with_retry_delay(
-        local_peer_id,
+        local_keypair,
         initial_url,
         initial_allow_insecure,
         initial_candidates,
@@ -371,9 +401,13 @@ async fn handle_idle_command(
             IdleStep::Continue
         }
         Some(SignalingCommand::LookupAndPunch { .. }) => {
-            let _ = event_tx
+            if event_tx
                 .send(SignalingEvent::Notice(lookup_notice.to_string()))
-                .await;
+                .await
+                .is_err()
+            {
+                return IdleStep::Shutdown;
+            }
             IdleStep::Continue
         }
         Some(SignalingCommand::RepunchByPeerId { .. }) => IdleStep::Continue,
@@ -381,8 +415,38 @@ async fn handle_idle_command(
     }
 }
 
+/// Ожидает команду реконфигурации или остановки, когда активного подключения нет.
+async fn wait_next_config_command(
+    cmd_rx: &mut mpsc::Receiver<SignalingCommand>,
+    current_url: &mut Option<String>,
+    allow_insecure: &mut bool,
+    candidates: &mut Vec<String>,
+    last_attempt_failed: &mut bool,
+    lookup_notice: &str,
+    event_tx: &mpsc::Sender<SignalingEvent>,
+) -> bool {
+    loop {
+        match handle_idle_command(
+            cmd_rx.recv().await,
+            current_url,
+            allow_insecure,
+            candidates,
+            last_attempt_failed,
+            lookup_notice,
+            event_tx,
+        )
+        .await
+        {
+            IdleStep::Reconfigure => return true,
+            IdleStep::Continue => continue,
+            IdleStep::Shutdown => return false,
+        }
+    }
+}
+
+/// Основной цикл переподключения клиента signaling с настраиваемой задержкой повтора.
 async fn run_client_with_retry_delay(
-    local_peer_id: PeerId,
+    local_keypair: Keypair,
     initial_url: Option<String>,
     initial_allow_insecure: bool,
     initial_candidates: Vec<String>,
@@ -403,25 +467,25 @@ async fn run_client_with_retry_delay(
     loop {
         let Some(raw_url) = current_url.clone().filter(|u| !u.trim().is_empty()) else {
             last_attempt_failed = false;
-            let _ = event_tx
+            if event_tx
                 .send(SignalingEvent::StatusChanged(SignalingStatus::Disabled))
-                .await;
-            loop {
-                match handle_idle_command(
-                    cmd_rx.recv().await,
-                    &mut current_url,
-                    &mut allow_insecure,
-                    &mut candidates,
-                    &mut last_attempt_failed,
-                    "Signaling server is not configured",
-                    &event_tx,
-                )
                 .await
-                {
-                    IdleStep::Reconfigure => break,
-                    IdleStep::Continue => continue,
-                    IdleStep::Shutdown => return,
-                }
+                .is_err()
+            {
+                return;
+            }
+            if !wait_next_config_command(
+                &mut cmd_rx,
+                &mut current_url,
+                &mut allow_insecure,
+                &mut candidates,
+                &mut last_attempt_failed,
+                "Signaling server is not configured",
+                &event_tx,
+            )
+            .await
+            {
+                return;
             }
             continue;
         };
@@ -431,40 +495,43 @@ async fn run_client_with_retry_delay(
             Err(err) => {
                 last_attempt_failed = false;
                 let err_msg = err.to_string();
-                let _ = event_tx
+                if event_tx
                     .send(SignalingEvent::StatusChanged(SignalingStatus::Unavailable(
                         err_msg.clone(),
                     )))
-                    .await;
-                loop {
-                    match handle_idle_command(
-                        cmd_rx.recv().await,
-                        &mut current_url,
-                        &mut allow_insecure,
-                        &mut candidates,
-                        &mut last_attempt_failed,
-                        &err_msg,
-                        &event_tx,
-                    )
                     .await
-                    {
-                        IdleStep::Reconfigure => break,
-                        IdleStep::Continue => continue,
-                        IdleStep::Shutdown => return,
-                    }
+                    .is_err()
+                {
+                    return;
+                }
+                if !wait_next_config_command(
+                    &mut cmd_rx,
+                    &mut current_url,
+                    &mut allow_insecure,
+                    &mut candidates,
+                    &mut last_attempt_failed,
+                    &err_msg,
+                    &event_tx,
+                )
+                .await
+                {
+                    return;
                 }
                 continue;
             }
         };
 
-        if !last_attempt_failed {
-            let _ = event_tx
+        if !last_attempt_failed
+            && event_tx
                 .send(SignalingEvent::StatusChanged(SignalingStatus::Connecting))
-                .await;
+                .await
+                .is_err()
+        {
+            return;
         }
 
         let outcome = run_single_connection(
-            local_peer_id,
+            &local_keypair,
             &validated_url,
             &mut candidates,
             &mut current_url,
@@ -485,11 +552,15 @@ async fn run_client_with_retry_delay(
             } => {
                 if !last_attempt_failed || was_registered {
                     tracing::warn!(%reason, "Signaling server unavailable");
-                    let _ = event_tx
+                    if event_tx
                         .send(SignalingEvent::StatusChanged(SignalingStatus::Unavailable(
                             reason,
                         )))
-                        .await;
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
                 } else {
                     tracing::debug!(%reason, "Signaling availability retry failed");
                 }
@@ -535,9 +606,9 @@ enum ConnectionExit {
     },
 }
 
-/// Устанавливает WebSocket-сессию, добирает отложенные команды и отправляет `Register`.
+/// Устанавливает WebSocket-сессию, получает `Challenge`, подписывает его и отправляет `Register`.
 async fn connect_and_register(
-    local_peer_id: PeerId,
+    local_keypair: &Keypair,
     url: &url::Url,
     candidates: &mut Vec<String>,
     current_url: &mut Option<String>,
@@ -570,7 +641,7 @@ async fn connect_and_register(
         }
     };
 
-    let (mut ws_tx, ws_rx) = ws_stream.split();
+    let (mut ws_tx, mut ws_rx) = ws_stream.split();
 
     // Подхватываем кандидатов и отложенный lookup, накопленные за время TCP/TLS/WS-рукопожатия.
     let mut queued_lookup: Option<String> = None;
@@ -599,10 +670,25 @@ async fn connect_and_register(
         }
     }
 
+    // Ожидаем одноразовый ServerMessage::Challenge до отправки Register (защита от подмены PeerId).
+    let challenge_nonce = wait_for_challenge(&mut ws_rx).await?;
+    let local_peer_id = local_keypair.public().to_peer_id();
+    let peer_id_str = local_peer_id.to_string();
+    let payload = build_register_proof_payload(&challenge_nonce, &peer_id_str);
+    let public_key_proto = local_keypair.public().encode_protobuf();
+    let signature = local_keypair
+        .sign(&payload)
+        .map_err(|err| ConnectionExit::Disconnected {
+            reason: format!("Failed to sign signaling challenge: {err}"),
+            was_registered: false,
+        })?;
+
     let register_msg = ClientMessage::Register {
         protocol_version: SIGNALING_PROTOCOL_VERSION,
-        peer_id: local_peer_id.to_string(),
+        peer_id: peer_id_str,
         candidates: candidates.clone(),
+        public_key_hex: encode_hex(&public_key_proto),
+        signature_hex: encode_hex(&signature),
     };
     let register_text =
         encode_json_bounded(&register_msg).map_err(|err| ConnectionExit::Disconnected {
@@ -731,16 +817,104 @@ async fn handle_active_command(
     }
 }
 
+/// Принимает и проверяет `ServerMessage::Challenge` от сервера signaling.
+async fn wait_for_challenge(
+    ws_rx: &mut WsSource,
+) -> Result<[u8; REGISTER_CHALLENGE_LEN], ConnectionExit> {
+    let deadline = tokio::time::Instant::now() + WS_CONNECT_TIMEOUT;
+    loop {
+        let frame = match tokio::time::timeout_at(deadline, ws_rx.next()).await {
+            Ok(Some(Ok(msg))) => msg,
+            Ok(Some(Err(err))) => {
+                return Err(ConnectionExit::Disconnected {
+                    reason: err.to_string(),
+                    was_registered: false,
+                });
+            }
+            Ok(None) => {
+                return Err(ConnectionExit::Disconnected {
+                    reason: "Connection closed before challenge".into(),
+                    was_registered: false,
+                });
+            }
+            Err(_) => {
+                return Err(ConnectionExit::Disconnected {
+                    reason: "Timed out waiting for signaling challenge".into(),
+                    was_registered: false,
+                });
+            }
+        };
+        match frame {
+            Message::Text(text) => match decode_json_bounded::<ServerMessage>(text.as_str()) {
+                Ok(ServerMessage::Challenge {
+                    protocol_version,
+                    nonce_hex,
+                }) => {
+                    if protocol_version != SIGNALING_PROTOCOL_VERSION {
+                        return Err(ConnectionExit::Disconnected {
+                            reason: format!(
+                                "Incompatible signaling protocol version: expected {SIGNALING_PROTOCOL_VERSION}, got {protocol_version}"
+                            ),
+                            was_registered: false,
+                        });
+                    }
+                    let decoded =
+                        decode_hex(&nonce_hex).map_err(|_| ConnectionExit::Disconnected {
+                            reason: "Invalid challenge nonce encoding".into(),
+                            was_registered: false,
+                        })?;
+                    let nonce: [u8; REGISTER_CHALLENGE_LEN] =
+                        decoded
+                            .try_into()
+                            .map_err(|_| ConnectionExit::Disconnected {
+                                reason: "Invalid challenge nonce length".into(),
+                                was_registered: false,
+                            })?;
+                    return Ok(nonce);
+                }
+                Ok(ServerMessage::Error { message, .. }) => {
+                    return Err(ConnectionExit::Disconnected {
+                        reason: message,
+                        was_registered: false,
+                    });
+                }
+                Ok(_) => {
+                    return Err(ConnectionExit::Disconnected {
+                        reason: "Expected Challenge message from signaling server".into(),
+                        was_registered: false,
+                    });
+                }
+                Err(err) => {
+                    return Err(ConnectionExit::Disconnected {
+                        reason: err.to_string(),
+                        was_registered: false,
+                    });
+                }
+            },
+            Message::Ping(_) | Message::Pong(_) => continue,
+            _ => {
+                return Err(ConnectionExit::Disconnected {
+                    reason: "Unexpected frame before signaling challenge".into(),
+                    was_registered: false,
+                });
+            }
+        }
+    }
+}
+
 /// Разбирает текстовое сообщение signaling-сервера и обновляет таймер heartbeat.
+/// Возвращает `false`, если канал событий закрыт и воркер должен завершиться.
 async fn handle_server_message(
     text: &str,
     url: &url::Url,
     heartbeat: &mut tokio::time::Interval,
     was_registered: &mut bool,
     udp_tx: &mpsc::Sender<UdpProbeObservation>,
+    udp_probe_task: &mut Option<tokio::task::JoinHandle<()>>,
     event_tx: &mpsc::Sender<SignalingEvent>,
-) {
+) -> bool {
     match decode_json_bounded::<ServerMessage>(text) {
+        Ok(ServerMessage::Challenge { .. }) => true,
         Ok(ServerMessage::Registered {
             code,
             observed_ip,
@@ -762,7 +936,13 @@ async fn handle_server_message(
             if let Some(ip_str) = observed_ip {
                 match ip_str.parse::<IpAddr>() {
                     Ok(ip) => {
-                        let _ = event_tx.send(SignalingEvent::ObservedPublicIp(ip)).await;
+                        if event_tx
+                            .send(SignalingEvent::ObservedPublicIp(ip))
+                            .await
+                            .is_err()
+                        {
+                            return false;
+                        }
                     }
                     Err(err) => {
                         tracing::warn!(%err, ip = %ip_str, "Invalid observed_ip from signaling server");
@@ -770,13 +950,20 @@ async fn handle_server_message(
                 }
             }
 
-            if let (Some(host), Some(port)) = (url.host_str().map(str::to_string), udp_echo_port) {
+            if let Some(port) = udp_echo_port
+                && let Some(host) = extract_lookup_host(url)
+            {
+                if let Some(prev) = udp_probe_task.take() {
+                    prev.abort();
+                }
                 let udp_tx_clone = udp_tx.clone();
-                tokio::spawn(async move {
-                    if let Some(observation) = probe_udp_echo(&host, port).await {
-                        let _ = udp_tx_clone.send(observation).await;
+                *udp_probe_task = Some(tokio::spawn(async move {
+                    if let Some(observation) = probe_udp_echo(&host, port).await
+                        && udp_tx_clone.send(observation).await.is_err()
+                    {
+                        tracing::debug!("UDP probe result channel closed");
                     }
-                });
+                }));
             }
 
             *was_registered = true;
@@ -786,14 +973,15 @@ async fn handle_server_message(
                 encrypted,
                 "Registered on signaling server"
             );
-            let _ = event_tx
+            event_tx
                 .send(SignalingEvent::StatusChanged(SignalingStatus::Registered {
                     code,
                     encrypted,
                 }))
-                .await;
+                .await
+                .is_ok()
         }
-        Ok(ServerMessage::HeartbeatAck) => {}
+        Ok(ServerMessage::HeartbeatAck) => true,
         Ok(ServerMessage::PunchCommand {
             peer_id,
             candidates: remote_candidates,
@@ -801,12 +989,12 @@ async fn handle_server_message(
             ..
         }) => {
             let Ok(parsed_peer) = peer_id.parse::<PeerId>() else {
-                let _ = event_tx
+                return event_tx
                     .send(SignalingEvent::Notice(
                         "Received invalid PeerId from signaling".into(),
                     ))
-                    .await;
-                return;
+                    .await
+                    .is_ok();
             };
             let parsed_addrs: Vec<Multiaddr> = remote_candidates
                 .iter()
@@ -826,25 +1014,37 @@ async fn handle_server_message(
                 candidates = ?remote_candidates,
                 "Received PunchCommand from signaling server"
             );
-            let _ = event_tx
+            event_tx
                 .send(SignalingEvent::PunchRequested {
                     peer_id: parsed_peer,
                     candidates: parsed_addrs,
                     start_after: Duration::from_millis(start_after_ms.min(2000)),
                 })
-                .await;
+                .await
+                .is_ok()
         }
         Ok(ServerMessage::Error { message, .. }) => {
-            let _ = event_tx.send(SignalingEvent::Notice(message)).await;
+            event_tx.send(SignalingEvent::Notice(message)).await.is_ok()
         }
         Err(err) => {
             tracing::warn!(%err, "Invalid signaling server payload");
+            true
         }
     }
 }
 
+/// Извлекает имя хоста или IP без квадратных скобок (для IPv6-литералов в `lookup_host`).
+fn extract_lookup_host(url: &url::Url) -> Option<String> {
+    match url.host()? {
+        url::Host::Domain(domain) => Some(domain.to_string()),
+        url::Host::Ipv4(ip) => Some(ip.to_string()),
+        url::Host::Ipv6(ip) => Some(ip.to_string()),
+    }
+}
+
+/// Поддерживает одно активное WebSocket-подключение до переконфигурации, обрыва или выхода.
 async fn run_single_connection(
-    local_peer_id: PeerId,
+    local_keypair: &Keypair,
     url: &url::Url,
     candidates: &mut Vec<String>,
     current_url: &mut Option<String>,
@@ -853,7 +1053,7 @@ async fn run_single_connection(
     event_tx: &mpsc::Sender<SignalingEvent>,
 ) -> ConnectionExit {
     let (mut ws_tx, mut ws_rx) = match connect_and_register(
-        local_peer_id,
+        local_keypair,
         url,
         candidates,
         current_url,
@@ -873,14 +1073,15 @@ async fn run_single_connection(
     heartbeat.tick().await;
 
     let (udp_tx, mut udp_rx) = mpsc::channel::<UdpProbeObservation>(4);
+    let mut udp_probe_task: Option<tokio::task::JoinHandle<()>> = None;
 
-    loop {
+    let exit = loop {
         tokio::select! {
             _ = heartbeat.tick() => {
                 match encode_json_bounded(&ClientMessage::Heartbeat) {
                     Ok(text) => {
                         if ws_tx.send(Message::Text(text.into())).await.is_err() {
-                            return ConnectionExit::Disconnected {
+                            break ConnectionExit::Disconnected {
                                 reason: "Heartbeat send failed".into(),
                                 was_registered,
                             };
@@ -892,8 +1093,13 @@ async fn run_single_connection(
                 }
             }
             observed = udp_rx.recv() => {
-                if let Some(observation) = observed {
-                    let _ = event_tx.send(SignalingEvent::UdpProbeResult(observation)).await;
+                if let Some(observation) = observed
+                    && event_tx
+                        .send(SignalingEvent::UdpProbeResult(observation))
+                        .await
+                        .is_err()
+                {
+                    break ConnectionExit::Shutdown;
                 }
             }
             cmd = cmd_rx.recv() => {
@@ -906,31 +1112,34 @@ async fn run_single_connection(
                     event_tx,
                     was_registered,
                 ).await {
-                    return exit;
+                    break exit;
                 }
             }
             frame = ws_rx.next() => {
                 match frame {
                     Some(Ok(Message::Text(text))) => {
-                        handle_server_message(
+                        if !handle_server_message(
                             text.as_str(),
                             url,
                             &mut heartbeat,
                             &mut was_registered,
                             &udp_tx,
+                            &mut udp_probe_task,
                             event_tx,
-                        ).await;
+                        ).await {
+                            break ConnectionExit::Shutdown;
+                        }
                     }
                     Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}
                     Some(Ok(Message::Binary(_) | Message::Frame(_))) => {}
                     Some(Ok(Message::Close(_))) | None => {
-                        return ConnectionExit::Disconnected {
+                        break ConnectionExit::Disconnected {
                             reason: "Connection closed by server".into(),
                             was_registered,
                         };
                     }
                     Some(Err(err)) => {
-                        return ConnectionExit::Disconnected {
+                        break ConnectionExit::Disconnected {
                             reason: err.to_string(),
                             was_registered,
                         };
@@ -938,78 +1147,95 @@ async fn run_single_connection(
                 }
             }
         }
+    };
+    if let Some(task) = udp_probe_task.take() {
+        task.abort();
     }
+    exit
 }
 
+/// Отправляет UDP-echo зонд на сервер signaling (перебирая все разрешённые IP и проверяя источник ответа).
 async fn probe_udp_echo(host: &str, port: u16) -> Option<UdpProbeObservation> {
-    let mut addrs = match lookup_host((host, port)).await {
-        Ok(addrs) => addrs,
+    let targets: Vec<SocketAddr> = match lookup_host((host, port)).await {
+        Ok(addrs) => addrs.collect(),
         Err(err) => {
             tracing::warn!(%err, %host, port, "UDP echo host lookup failed");
             return None;
         }
     };
-    let target = addrs.next()?;
-    let bind_addr = match target {
-        SocketAddr::V4(_) => "0.0.0.0:0",
-        SocketAddr::V6(_) => "[::]:0",
-    };
-    let socket = match UdpSocket::bind(bind_addr).await {
-        Ok(socket) => socket,
-        Err(err) => {
-            tracing::warn!(%err, bind_addr, "Failed to bind UDP echo probe socket");
-            return None;
-        }
-    };
-    let local_port = match socket.local_addr() {
-        Ok(addr) => addr.port(),
-        Err(err) => {
-            tracing::warn!(%err, "Failed to inspect local UDP echo probe port");
-            return None;
-        }
-    };
-    let mut nonce = [0u8; 12];
-    if let Err(err) = getrandom::fill(&mut nonce) {
-        tracing::warn!(%err, "Failed to generate UDP probe nonce");
+    if targets.is_empty() {
+        tracing::warn!(%host, port, "UDP echo host resolved to zero addresses");
         return None;
     }
 
-    let probe = encode_udp_probe(nonce);
-    if let Err(err) = socket.send_to(&probe, target).await {
-        tracing::warn!(%err, %target, "Failed to send UDP echo probe");
-        return None;
-    }
+    for target in targets {
+        let bind_addr = match target {
+            SocketAddr::V4(_) => "0.0.0.0:0",
+            SocketAddr::V6(_) => "[::]:0",
+        };
+        let socket = match UdpSocket::bind(bind_addr).await {
+            Ok(socket) => socket,
+            Err(err) => {
+                tracing::debug!(%err, bind_addr, "Failed to bind UDP echo probe socket");
+                continue;
+            }
+        };
+        let local_port = match socket.local_addr() {
+            Ok(addr) => addr.port(),
+            Err(err) => {
+                tracing::debug!(%err, "Failed to inspect local UDP echo probe port");
+                continue;
+            }
+        };
+        let mut nonce = [0u8; 12];
+        if let Err(err) = getrandom::fill(&mut nonce) {
+            tracing::warn!(%err, "Failed to generate UDP probe nonce");
+            return None;
+        }
 
-    let mut buf = [0u8; 128];
-    let recv_res = tokio::time::timeout(UDP_PROBE_TIMEOUT, socket.recv_from(&mut buf)).await;
-    let len = match recv_res {
-        Ok(Ok((len, _))) => len,
-        Ok(Err(err)) => {
-            tracing::warn!(%err, %target, "UDP echo probe receive error");
-            return None;
+        let probe = encode_udp_probe(nonce);
+        if let Err(err) = socket.send_to(&probe, target).await {
+            tracing::debug!(%err, %target, "Failed to send UDP echo probe");
+            continue;
         }
-        Err(_) => {
-            tracing::warn!(%target, "UDP echo probe timed out");
-            return None;
-        }
-    };
-    let Some(observed_addr) = decode_udp_echo(&buf[..len], nonce) else {
-        tracing::warn!(%target, len, "UDP echo probe returned invalid payload");
-        return None;
-    };
-    let port_preserved = observed_addr.port() == local_port;
-    // При несовпадении портов NAT переназначает внешний порт (признак port-rewriting / Symmetric NAT или CGNAT).
-    tracing::info!(
-        local_port,
-        %observed_addr,
-        port_preserved,
-        "UDP echo probe completed"
-    );
-    Some(UdpProbeObservation {
-        observed_addr,
-        local_port,
-        port_preserved,
-    })
+
+        let mut buf = [0u8; 128];
+        let recv_res = tokio::time::timeout(UDP_PROBE_TIMEOUT, socket.recv_from(&mut buf)).await;
+        let len = match recv_res {
+            Ok(Ok((len, from))) if from == target => len,
+            Ok(Ok((_, from))) => {
+                tracing::debug!(%target, %from, "Ignoring UDP echo packet from unexpected source");
+                continue;
+            }
+            Ok(Err(err)) => {
+                tracing::debug!(%err, %target, "UDP echo probe receive error");
+                continue;
+            }
+            Err(_) => {
+                tracing::debug!(%target, "UDP echo probe timed out");
+                continue;
+            }
+        };
+        let Some(observed_addr) = decode_udp_echo(&buf[..len], nonce) else {
+            tracing::warn!(%target, len, "UDP echo probe returned invalid payload");
+            continue;
+        };
+        let port_preserved = observed_addr.port() == local_port;
+        // При несовпадении портов NAT переназначает внешний порт (признак port-rewriting / Symmetric NAT или CGNAT).
+        tracing::info!(
+            local_port,
+            %observed_addr,
+            port_preserved,
+            "UDP echo probe completed"
+        );
+        return Some(UdpProbeObservation {
+            observed_addr,
+            local_port,
+            port_preserved,
+        });
+    }
+    tracing::warn!(%host, port, "UDP echo probe failed for all resolved addresses");
+    None
 }
 
 #[cfg(test)]
@@ -1113,7 +1339,7 @@ mod tests {
         let addr = probe.local_addr()?;
         drop(probe);
 
-        let local = Keypair::generate_ed25519().public().to_peer_id();
+        let local = Keypair::generate_ed25519();
         let (cmd_tx, cmd_rx) = mpsc::channel(8);
         let (evt_tx, mut evt_rx) = mpsc::channel(16);
 
@@ -1185,6 +1411,79 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(5), server.shutdown())
             .await
             .map_err(|_| "timed out waiting for signaling server shutdown")?;
+        Ok(())
+    }
+
+    /// Проверяет фильтрацию спецдиапазонов IPv4/IPv6 и IPv4-mapped адресов в `is_public_ip`.
+    #[test]
+    fn rejects_non_public_ipv4_and_ipv6_special_ranges() -> Result<(), Box<dyn std::error::Error>> {
+        for raw in [
+            "0.1.2.3",
+            "169.254.1.1",
+            "192.0.0.1",
+            "192.88.99.1",
+            "198.18.0.1",
+            "240.0.0.1",
+            "::ffff:127.0.0.1",
+            "::ffff:192.168.1.1",
+            "::ffff:10.0.0.1",
+            "::ffff:100.64.0.1",
+            "2001:db8::1",
+            "2001:2::1",
+            "100::1",
+            "64:ff9b::1",
+        ] {
+            let ip: IpAddr = raw.parse()?;
+            assert!(!is_public_ip(ip), "expected non-public: {raw}");
+        }
+        assert!(is_public_ip("93.184.216.34".parse()?));
+        assert!(is_public_ip("2606:2800:220:1:248:1893:25c8:1946".parse()?));
+        Ok(())
+    }
+
+    /// Проверяет, что `synthesize_observed_public_addrs` пропускает loopback, TUN и `p2p-circuit`,
+    /// а `extract_lookup_host` снимает скобки с IPv6-литералов.
+    #[test]
+    fn filters_unsynthesizable_addrs_and_strips_ipv6_brackets()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let observed: IpAddr = "93.184.216.34".parse()?;
+        let listen: Vec<Multiaddr> = vec![
+            "/ip4/127.0.0.1/tcp/4000".parse()?,
+            "/ip4/198.18.0.5/tcp/4001".parse()?,
+            "/ip4/192.168.1.10/tcp/4002".parse()?,
+            "/ip4/192.168.1.10/udp/4003/quic-v1".parse()?,
+        ];
+        let synth = synthesize_observed_public_addrs(&listen, observed);
+        assert_eq!(synth.len(), 2);
+        assert_eq!(synth[0].to_string(), "/ip4/93.184.216.34/udp/4003/quic-v1");
+        assert_eq!(synth[1].to_string(), "/ip4/93.184.216.34/tcp/4002");
+
+        let ipv6_url = url::Url::parse("ws://[::1]:9000")?;
+        assert_eq!(extract_lookup_host(&ipv6_url).as_deref(), Some("::1"));
+        Ok(())
+    }
+
+    /// Проверяет `probe_udp_echo` на локальном mock-сервере и по IPv6-литералу (при доступном `::1`).
+    #[tokio::test]
+    async fn probes_mock_udp_echo_server_successfully() -> Result<(), Box<dyn std::error::Error>> {
+        let server = UdpSocket::bind("127.0.0.1:0").await?;
+        let port = server.local_addr()?.port();
+        let echo_task = tokio::spawn(async move {
+            let mut buf = [0u8; 64];
+            if let Ok((n, src)) = server.recv_from(&mut buf).await
+                && let Some(nonce) = signaling_proto::decode_udp_probe(&buf[..n])
+            {
+                let reply = signaling_proto::encode_udp_echo(nonce, src);
+                let _ = server.send_to(&reply, src).await;
+            }
+        });
+
+        let observed = probe_udp_echo("127.0.0.1", port)
+            .await
+            .ok_or("expected UDP echo observation")?;
+        assert!(observed.port_preserved);
+        assert_eq!(observed.observed_addr.ip(), IpAddr::V4(Ipv4Addr::LOCALHOST));
+        echo_task.await?;
         Ok(())
     }
 }

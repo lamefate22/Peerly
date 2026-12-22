@@ -28,7 +28,7 @@ impl CoreState {
     pub(super) fn handle_swarm_event(&mut self, event: SwarmEvent<PeerlyBehaviourEvent>) {
         match event {
             SwarmEvent::NewListenAddr { address, .. } => {
-                let full_address = address.with(Protocol::P2p(*self.swarm.local_peer_id()));
+                let full_address = self.with_local_peer_suffix(&address);
                 tracing::info!(address = %full_address, "Listening on address");
                 if !self.listen_addresses.contains(&full_address) {
                     if !self.tun_detected && signaling::is_tun_multiaddr(&full_address) {
@@ -115,8 +115,22 @@ impl CoreState {
             SwarmEvent::ListenerError { error, .. } => {
                 tracing::warn!(%error, "Listener error");
             }
-            SwarmEvent::ListenerClosed { reason, .. } => {
-                tracing::info!(?reason, "Listener closed");
+            SwarmEvent::ListenerClosed {
+                addresses, reason, ..
+            } => {
+                tracing::info!(?reason, count = addresses.len(), "Listener closed");
+                let mut changed = false;
+                for addr in addresses {
+                    let full = self.with_local_peer_suffix(&addr);
+                    let before = self.listen_addresses.len();
+                    self.listen_addresses.retain(|a| a != &full);
+                    changed |= self.listen_addresses.len() != before;
+                }
+                if changed {
+                    self.push_upnp_mappings();
+                    self.push_signaling_candidates();
+                    self.publish_snapshot();
+                }
             }
             SwarmEvent::Behaviour(behaviour_event) => self.handle_behaviour_event(behaviour_event),
             _ => {}
@@ -147,15 +161,25 @@ impl CoreState {
                     self.publish_snapshot();
                 }
             }
-            PeerlyBehaviourEvent::Identify(identify::Event::Received { peer_id, info, .. }) => {
-                tracing::info!(
-                    %peer_id,
-                    observed_addr = %info.observed_addr,
-                    listen_addrs = info.listen_addrs.len(),
-                    "Identify info received"
-                );
-            }
-            PeerlyBehaviourEvent::Identify(_) => {}
+            PeerlyBehaviourEvent::Identify(identify_event) => match identify_event {
+                identify::Event::Received { peer_id, info, .. } => {
+                    tracing::info!(
+                        %peer_id,
+                        observed_addr = %info.observed_addr,
+                        listen_addrs = info.listen_addrs.len(),
+                        "Identify info received"
+                    );
+                }
+                identify::Event::Sent { peer_id, .. } => {
+                    tracing::debug!(%peer_id, "Identify info sent");
+                }
+                identify::Event::Pushed { peer_id, .. } => {
+                    tracing::debug!(%peer_id, "Identify info pushed");
+                }
+                identify::Event::Error { peer_id, error, .. } => {
+                    tracing::debug!(%peer_id, %error, "Identify exchange error");
+                }
+            },
             PeerlyBehaviourEvent::Messages(msg_event) => self.handle_message_event(msg_event),
         }
     }

@@ -2,12 +2,15 @@
 
 use crate::registry::{Registrar, RegistrarConfig, RegistrationRequest};
 use futures::{SinkExt, StreamExt};
+use libp2p_identity::PublicKey;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
 use signaling_proto::{
-    ClientMessage, MAX_SIGNALING_MESSAGE_BYTES, ServerMessage, SignalingErrorCode,
-    decode_json_bounded, decode_udp_probe, encode_json_bounded, encode_udp_echo,
+    ClientMessage, MAX_PUBLIC_KEY_PROTO_LEN, MAX_SIGNALING_MESSAGE_BYTES, MAX_SIGNATURE_LEN,
+    REGISTER_CHALLENGE_LEN, SIGNALING_PROTOCOL_VERSION, ServerMessage, SignalingErrorCode,
+    build_register_proof_payload, decode_hex, decode_json_bounded, decode_udp_probe, encode_hex,
+    encode_json_bounded, encode_udp_echo,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
@@ -43,6 +46,123 @@ const MAX_UDP_RATE_ENTRIES: usize = 10_000;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Запас сверх TTL регистрации до закрытия неактивного WebSocket-соединения.
 const WS_IDLE_TIMEOUT_MARGIN: Duration = Duration::from_secs(30);
+/// Длина окна ограничения частоты `Register` на одном соединении.
+const REGISTER_WINDOW: Duration = Duration::from_secs(60);
+/// Максимальное число попыток `Register` за окно на одном соединении.
+const MAX_REGISTERS_PER_WINDOW: u32 = 5;
+/// Длина окна ограничения частоты `Heartbeat` на одном соединении.
+const HEARTBEAT_WINDOW: Duration = Duration::from_secs(10);
+/// Максимальное число `Heartbeat` за окно на одном соединении.
+const MAX_HEARTBEATS_PER_WINDOW: u32 = 10;
+/// Длина окна ограничения частоты невалидных/бинарных фреймов.
+const INVALID_FRAME_WINDOW: Duration = Duration::from_secs(10);
+/// Максимальное число невалидных/бинарных фреймов за окно до закрытия соединения.
+const MAX_INVALID_FRAMES_PER_WINDOW: u32 = 10;
+
+/// Скользящий счётчик событий одного типа для защиты одного соединения от флуда.
+struct FixedWindowCounter {
+    window_start: Instant,
+    window: Duration,
+    count: u32,
+    limit: u32,
+}
+
+impl FixedWindowCounter {
+    fn new(now: Instant, window: Duration, limit: u32) -> Self {
+        Self {
+            window_start: now,
+            window,
+            count: 0,
+            limit,
+        }
+    }
+
+    fn allow(&mut self, now: Instant) -> bool {
+        if now.saturating_duration_since(self.window_start) > self.window {
+            self.window_start = now;
+            self.count = 0;
+        }
+        if self.count >= self.limit {
+            return false;
+        }
+        self.count = self.count.saturating_add(1);
+        true
+    }
+}
+
+/// Состояние безопасности и лимитов одного активного WebSocket-соединения.
+struct ConnSecurityState {
+    challenge_nonce: [u8; REGISTER_CHALLENGE_LEN],
+    register_limit: FixedWindowCounter,
+    heartbeat_limit: FixedWindowCounter,
+    invalid_limit: FixedWindowCounter,
+    is_registered: bool,
+}
+
+impl ConnSecurityState {
+    fn new(challenge_nonce: [u8; REGISTER_CHALLENGE_LEN], now: Instant) -> Self {
+        Self {
+            challenge_nonce,
+            register_limit: FixedWindowCounter::new(now, REGISTER_WINDOW, MAX_REGISTERS_PER_WINDOW),
+            heartbeat_limit: FixedWindowCounter::new(
+                now,
+                HEARTBEAT_WINDOW,
+                MAX_HEARTBEATS_PER_WINDOW,
+            ),
+            invalid_limit: FixedWindowCounter::new(
+                now,
+                INVALID_FRAME_WINDOW,
+                MAX_INVALID_FRAMES_PER_WINDOW,
+            ),
+            is_registered: false,
+        }
+    }
+}
+
+/// Таблица лимитов UDP-echo с амортизированным `O(1)` вытеснением по FIFO.
+#[derive(Default)]
+struct UdpRateLimiter {
+    buckets: HashMap<IpAddr, (Instant, u32)>,
+    order: VecDeque<(Instant, IpAddr)>,
+}
+
+impl UdpRateLimiter {
+    fn allow(&mut self, ip: IpAddr, now: Instant) -> bool {
+        if !self.buckets.contains_key(&ip) && self.buckets.len() >= MAX_UDP_RATE_ENTRIES {
+            while let Some(&(ts, front_ip)) = self.order.front() {
+                let expired = now.saturating_duration_since(ts) > UDP_ECHO_WINDOW;
+                if !expired && self.buckets.len() < MAX_UDP_RATE_ENTRIES {
+                    break;
+                }
+                self.order.pop_front();
+                if self
+                    .buckets
+                    .get(&front_ip)
+                    .is_some_and(|(started, _)| *started == ts)
+                {
+                    self.buckets.remove(&front_ip);
+                }
+            }
+        }
+
+        match self.buckets.get_mut(&ip) {
+            Some((window_start, count))
+                if now.saturating_duration_since(*window_start) <= UDP_ECHO_WINDOW =>
+            {
+                if *count >= MAX_UDP_ECHO_PER_WINDOW {
+                    return false;
+                }
+                *count = count.saturating_add(1);
+                true
+            }
+            _ => {
+                self.buckets.insert(ip, (now, 1));
+                self.order.push_back((now, ip));
+                true
+            }
+        }
+    }
+}
 
 /// Счётчик активных подключений с разбивкой по IP с RAII-освобождением.
 #[derive(Default)]
@@ -294,7 +414,7 @@ async fn wait_for_shutdown(shutdown: &mut watch::Receiver<bool>) {
 
 async fn run_udp_echo(socket: Arc<UdpSocket>, mut shutdown: watch::Receiver<bool>) {
     let mut buf = [0u8; 64];
-    let mut rate_buckets: HashMap<IpAddr, (Instant, u32)> = HashMap::new();
+    let mut rate_limiter = UdpRateLimiter::default();
     loop {
         tokio::select! {
             _ = wait_for_shutdown(&mut shutdown) => break,
@@ -303,7 +423,7 @@ async fn run_udp_echo(socket: Arc<UdpSocket>, mut shutdown: watch::Receiver<bool
                     Ok((len, src_addr)) => {
                         if let Some(nonce) = decode_udp_probe(&buf[..len]) {
                             let now = Instant::now();
-                            if !allow_udp_echo_request(&mut rate_buckets, src_addr.ip(), now) {
+                            if !rate_limiter.allow(src_addr.ip(), now) {
                                 tracing::debug!(ip = %src_addr.ip(), "Rate-limited UDP echo request");
                                 continue;
                             }
@@ -323,39 +443,19 @@ async fn run_udp_echo(socket: Arc<UdpSocket>, mut shutdown: watch::Receiver<bool
     }
 }
 
+#[cfg(test)]
 fn allow_udp_echo_request(
     buckets: &mut HashMap<IpAddr, (Instant, u32)>,
     ip: IpAddr,
     now: Instant,
 ) -> bool {
-    if !buckets.contains_key(&ip) && buckets.len() >= MAX_UDP_RATE_ENTRIES {
-        buckets
-            .retain(|_, (started, _)| now.saturating_duration_since(*started) <= UDP_ECHO_WINDOW);
-        if buckets.len() >= MAX_UDP_RATE_ENTRIES
-            && let Some(&oldest_ip) = buckets
-                .iter()
-                .min_by_key(|(_, (started, _))| *started)
-                .map(|(addr, _)| addr)
-        {
-            buckets.remove(&oldest_ip);
-        }
-    }
-
-    match buckets.get_mut(&ip) {
-        Some((window_start, count))
-            if now.saturating_duration_since(*window_start) <= UDP_ECHO_WINDOW =>
-        {
-            if *count >= MAX_UDP_ECHO_PER_WINDOW {
-                return false;
-            }
-            *count = count.saturating_add(1);
-            true
-        }
-        _ => {
-            buckets.insert(ip, (now, 1));
-            true
-        }
-    }
+    let mut limiter = UdpRateLimiter {
+        buckets: std::mem::take(buckets),
+        order: VecDeque::new(),
+    };
+    let allowed = limiter.allow(ip, now);
+    *buckets = limiter.buckets;
+    allowed
 }
 
 async fn run_purge_loop(registrar: Arc<Mutex<Registrar>>, mut shutdown: watch::Receiver<bool>) {
@@ -389,7 +489,10 @@ async fn run_accept_loop(
     idle_timeout: Duration,
     mut shutdown: watch::Receiver<bool>,
 ) {
+    let mut ws_tasks = tokio::task::JoinSet::new();
     loop {
+        // Периодически собираем уже завершившиеся задачи WS, чтобы JoinSet не рос в памяти.
+        while ws_tasks.try_join_next().is_some() {}
         tokio::select! {
             _ = wait_for_shutdown(&mut shutdown) => break,
             accepted = listener.accept() => {
@@ -424,7 +527,7 @@ async fn run_accept_loop(
                 let ip_tracker = Arc::clone(&ip_tracker);
                 let shutdown = shutdown.clone();
 
-                tokio::spawn(async move {
+                ws_tasks.spawn(async move {
                     let _permit = permit;
                     let _pre_ip_guard = pre_ip_guard;
                     if let Some(acceptor) = tls {
@@ -464,6 +567,11 @@ async fn run_accept_loop(
                     }
                 });
             }
+        }
+    }
+    while let Some(res) = ws_tasks.join_next().await {
+        if let Err(err) = res {
+            tracing::debug!(%err, "WebSocket handler task terminated with error");
         }
     }
 }
@@ -529,6 +637,12 @@ async fn handle_ws_connection<S>(
         None
     };
 
+    let mut challenge_nonce = [0u8; REGISTER_CHALLENGE_LEN];
+    if let Err(err) = getrandom::fill(&mut challenge_nonce) {
+        tracing::error!(conn_id, %err, "Failed to generate registration challenge nonce");
+        return;
+    }
+
     let (mut ws_tx, mut ws_rx) = ws_stream.split();
     let (out_tx, mut out_rx) = mpsc::channel::<ServerMessage>(32);
     let (writer_done_tx, writer_done_rx) = oneshot::channel::<()>();
@@ -550,6 +664,20 @@ async fn handle_ws_connection<S>(
         let _ = writer_done_tx.send(());
     });
 
+    if out_tx
+        .send(ServerMessage::Challenge {
+            protocol_version: SIGNALING_PROTOCOL_VERSION,
+            nonce_hex: encode_hex(&challenge_nonce),
+        })
+        .await
+        .is_err()
+    {
+        drop(out_tx);
+        let _ = writer_done_rx.await;
+        return;
+    }
+
+    let mut sec = ConnSecurityState::new(challenge_nonce, Instant::now());
     let mut idle_deadline = Instant::now() + idle_timeout;
 
     loop {
@@ -560,18 +688,21 @@ async fn handle_ws_connection<S>(
                 break;
             }
             frame = ws_rx.next() => {
-                let keep_open = handle_incoming_ws_frame(
+                let (keep_open, refresh_idle) = handle_incoming_ws_frame(
                     conn_id,
                     remote_ip,
                     frame,
                     &registrar,
                     &out_tx,
+                    &mut sec,
                 )
                 .await;
                 if !keep_open {
                     break;
                 }
-                idle_deadline = Instant::now() + idle_timeout;
+                if refresh_idle {
+                    idle_deadline = Instant::now() + idle_timeout;
+                }
             }
         }
     }
@@ -587,37 +718,105 @@ async fn handle_ws_connection<S>(
     }
 }
 
+/// Обрабатывает один WebSocket-фрейм. Возвращает `(keep_open, refresh_idle_deadline)`.
 async fn handle_incoming_ws_frame(
     conn_id: u64,
     remote_ip: IpAddr,
     frame: Option<Result<Message, tokio_tungstenite::tungstenite::Error>>,
     registrar: &Mutex<Registrar>,
     out_tx: &mpsc::Sender<ServerMessage>,
-) -> bool {
+    sec: &mut ConnSecurityState,
+) -> (bool, bool) {
+    let now = Instant::now();
     match frame {
         Some(Ok(Message::Text(text))) => {
-            if let Some(reply) =
-                process_client_text(conn_id, remote_ip, text.as_str(), registrar, out_tx).await
-                && out_tx.send(reply).await.is_err()
+            let (reply, valid_activity) = process_client_text(
+                conn_id,
+                remote_ip,
+                text.as_str(),
+                registrar,
+                out_tx,
+                sec,
+                now,
+            )
+            .await;
+            if let Some(msg) = reply
+                && out_tx.send(msg).await.is_err()
             {
-                return false;
+                return (false, false);
             }
-            true
+            if !valid_activity && !sec.invalid_limit.allow(now) {
+                tracing::debug!(conn_id, %remote_ip, "Closing connection after repeated invalid frames");
+                return (false, false);
+            }
+            (true, sec.is_registered && valid_activity)
         }
         Some(Ok(Message::Binary(_))) => {
+            if !sec.invalid_limit.allow(now) {
+                return (false, false);
+            }
             let err_msg = ServerMessage::Error {
                 code: SignalingErrorCode::InvalidRequest,
                 message: "Binary frames are not supported".into(),
             };
-            out_tx.send(err_msg).await.is_ok()
+            (out_tx.send(err_msg).await.is_ok(), false)
         }
-        Some(Ok(Message::Ping(_) | Message::Pong(_) | Message::Frame(_))) => true,
-        Some(Ok(Message::Close(_))) | None => false,
+        Some(Ok(Message::Ping(_) | Message::Pong(_) | Message::Frame(_))) => {
+            // Незарегистрированные клиенты не могут удерживать WS-слот через Ping/Pong.
+            (true, sec.is_registered)
+        }
+        Some(Ok(Message::Close(_))) | None => (false, false),
         Some(Err(err)) => {
             tracing::debug!(conn_id, %err, "WebSocket receive error");
-            false
+            (false, false)
         }
     }
+}
+
+/// Проверяет криптографическое доказательство владения `PeerId` (вне глобальной блокировки реестра).
+fn verify_registration_proof(
+    nonce: &[u8; REGISTER_CHALLENGE_LEN],
+    peer_id: &str,
+    public_key_hex: &str,
+    signature_hex: &str,
+) -> Result<(), ServerMessage> {
+    let pub_bytes = decode_hex(public_key_hex).map_err(|_| ServerMessage::Error {
+        code: SignalingErrorCode::InvalidRequest,
+        message: "Invalid public key encoding".into(),
+    })?;
+    let sig_bytes = decode_hex(signature_hex).map_err(|_| ServerMessage::Error {
+        code: SignalingErrorCode::InvalidRequest,
+        message: "Invalid signature encoding".into(),
+    })?;
+    if pub_bytes.is_empty()
+        || pub_bytes.len() > MAX_PUBLIC_KEY_PROTO_LEN
+        || sig_bytes.is_empty()
+        || sig_bytes.len() > MAX_SIGNATURE_LEN
+    {
+        return Err(ServerMessage::Error {
+            code: SignalingErrorCode::InvalidRequest,
+            message: "Invalid public key or signature length".into(),
+        });
+    }
+    let public_key =
+        PublicKey::try_decode_protobuf(&pub_bytes).map_err(|_| ServerMessage::Error {
+            code: SignalingErrorCode::InvalidRequest,
+            message: "Invalid libp2p public key protobuf".into(),
+        })?;
+    if public_key.to_peer_id().to_base58() != peer_id {
+        return Err(ServerMessage::Error {
+            code: SignalingErrorCode::InvalidRequest,
+            message: "Public key does not match claimed PeerId".into(),
+        });
+    }
+    let payload = build_register_proof_payload(nonce, peer_id);
+    if !public_key.verify(&payload, &sig_bytes) {
+        return Err(ServerMessage::Error {
+            code: SignalingErrorCode::InvalidRequest,
+            message: "Invalid registration challenge signature".into(),
+        });
+    }
+    Ok(())
 }
 
 async fn process_client_text(
@@ -626,24 +825,58 @@ async fn process_client_text(
     text: &str,
     registrar: &Mutex<Registrar>,
     out_tx: &mpsc::Sender<ServerMessage>,
-) -> Option<ServerMessage> {
+    sec: &mut ConnSecurityState,
+    now: Instant,
+) -> (Option<ServerMessage>, bool) {
     let client_msg: ClientMessage = match decode_json_bounded(text) {
         Ok(msg) => msg,
         Err(err) => {
-            return Some(ServerMessage::Error {
-                code: SignalingErrorCode::InvalidRequest,
-                message: err.to_string(),
-            });
+            return (
+                Some(ServerMessage::Error {
+                    code: SignalingErrorCode::InvalidRequest,
+                    message: err.to_string(),
+                }),
+                false,
+            );
         }
     };
 
-    let now = Instant::now();
     match client_msg {
         ClientMessage::Register {
             protocol_version,
             peer_id,
             candidates,
+            public_key_hex,
+            signature_hex,
         } => {
+            if !sec.register_limit.allow(now) {
+                return (
+                    Some(ServerMessage::Error {
+                        code: SignalingErrorCode::RateLimited,
+                        message: "Too many registration attempts; try again later".into(),
+                    }),
+                    false,
+                );
+            }
+            if protocol_version != SIGNALING_PROTOCOL_VERSION {
+                return (
+                    Some(ServerMessage::Error {
+                        code: SignalingErrorCode::IncompatibleVersion,
+                        message: format!(
+                            "Incompatible signaling protocol version: expected {SIGNALING_PROTOCOL_VERSION}, got {protocol_version}"
+                        ),
+                    }),
+                    false,
+                );
+            }
+            if let Err(err_msg) = verify_registration_proof(
+                &sec.challenge_nonce,
+                &peer_id,
+                &public_key_hex,
+                &signature_hex,
+            ) {
+                return (Some(err_msg), false);
+            }
             let mut guard = registrar.lock().await;
             let res = guard.register(
                 conn_id,
@@ -656,30 +889,48 @@ async fn process_client_text(
                 out_tx.clone(),
                 now,
             );
-            Some(res.unwrap_or_else(|e| e))
+            let ok = res.is_ok();
+            if ok {
+                sec.is_registered = true;
+            }
+            (Some(res.unwrap_or_else(|e| e)), ok)
         }
         ClientMessage::UpdateCandidates { candidates } => {
             let mut guard = registrar.lock().await;
-            guard.update_candidates(conn_id, candidates, now).err()
+            let err = guard.update_candidates(conn_id, candidates, now).err();
+            let ok = err.is_none();
+            (err, ok)
         }
         ClientMessage::Heartbeat => {
+            if !sec.heartbeat_limit.allow(now) {
+                return (
+                    Some(ServerMessage::Error {
+                        code: SignalingErrorCode::RateLimited,
+                        message: "Too many heartbeat messages".into(),
+                    }),
+                    false,
+                );
+            }
             let mut guard = registrar.lock().await;
             let res = guard.heartbeat(conn_id, now);
-            Some(res.unwrap_or_else(|e| e))
+            let ok = res.is_ok();
+            (Some(res.unwrap_or_else(|e| e)), ok)
         }
         ClientMessage::LookupAndPunch { target_code } => {
             let dispatch = {
                 let mut guard = registrar.lock().await;
                 guard.lookup_and_punch(conn_id, remote_ip, &target_code, now)
             };
-            dispatch_punch_result(dispatch)
+            let ok = dispatch.is_ok();
+            (dispatch_punch_result(dispatch), ok)
         }
         ClientMessage::RepunchByPeerId { target_peer_id } => {
             let dispatch = {
                 let mut guard = registrar.lock().await;
                 guard.repunch_by_peer_id(conn_id, remote_ip, &target_peer_id, now)
             };
-            dispatch_punch_result(dispatch)
+            let ok = dispatch.is_ok();
+            (dispatch_punch_result(dispatch), ok)
         }
     }
 }
@@ -700,24 +951,26 @@ fn dispatch_punch_result(
 }
 
 fn extract_forwarded_client_ip(req: &HandshakeRequest) -> Option<IpAddr> {
-    if let Some(xff) = req
-        .headers()
-        .get("x-forwarded-for")
-        .and_then(|v| v.to_str().ok())
-        && let Some(ip) = xff.rsplit(',').find_map(parse_forwarded_ip_token)
-    {
-        return Some(ip);
+    // Разбираем все заголовки в обратном порядке, чтобы корректно брать правый IP, добавленный прокси.
+    for value in req.headers().get_all("x-forwarded-for").iter().rev() {
+        if let Ok(xff) = value.to_str()
+            && let Some(ip) = xff.rsplit(',').find_map(parse_forwarded_ip_token)
+        {
+            return Some(ip);
+        }
     }
 
-    if let Some(forwarded) = req.headers().get("forwarded").and_then(|v| v.to_str().ok()) {
-        for segment in forwarded.split([',', ';']).rev() {
-            let trimmed = segment.trim();
-            if trimmed
-                .get(..4)
-                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("for="))
-                && let Some(ip) = parse_forwarded_ip_token(&trimmed[4..])
-            {
-                return Some(ip);
+    for value in req.headers().get_all("forwarded").iter().rev() {
+        if let Ok(forwarded) = value.to_str() {
+            for segment in forwarded.split([',', ';']).rev() {
+                let trimmed = segment.trim();
+                if trimmed
+                    .get(..4)
+                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case("for="))
+                    && let Some(ip) = parse_forwarded_ip_token(&trimmed[4..])
+                {
+                    return Some(ip);
+                }
             }
         }
     }
@@ -768,45 +1021,81 @@ mod tests {
         let observed = decode_udp_echo(&buf[..n], nonce).ok_or("invalid udp echo")?;
         assert_eq!(observed.port(), udp.local_addr()?.port());
 
+        // Вспомогательная функция v2-регистрации через challenge-response для тестов.
+        async fn register_with_challenge<S>(
+            ws: &mut tokio_tungstenite::WebSocketStream<S>,
+            keypair: &libp2p_identity::Keypair,
+            claimed_peer_id: Option<&str>,
+            candidates: Vec<String>,
+        ) -> Result<(String, ServerMessage), Box<dyn std::error::Error>>
+        where
+            S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+        {
+            let Some(Ok(Message::Text(chal_text))) = ws.next().await else {
+                return Err("expected Challenge frame".into());
+            };
+            let ServerMessage::Challenge {
+                protocol_version,
+                nonce_hex,
+            } = decode_json_bounded(chal_text.as_str())?
+            else {
+                return Err("expected ServerMessage::Challenge".into());
+            };
+            assert_eq!(protocol_version, SIGNALING_PROTOCOL_VERSION);
+            let nonce: [u8; REGISTER_CHALLENGE_LEN] = decode_hex(&nonce_hex)?
+                .try_into()
+                .map_err(|_| "bad nonce len")?;
+            let peer_id = claimed_peer_id
+                .map(str::to_string)
+                .unwrap_or_else(|| keypair.public().to_peer_id().to_base58());
+            let payload = build_register_proof_payload(&nonce, &peer_id);
+            let sig = keypair.sign(&payload)?;
+            ws.send(Message::Text(
+                encode_json_bounded(&ClientMessage::Register {
+                    protocol_version: SIGNALING_PROTOCOL_VERSION,
+                    peer_id: peer_id.clone(),
+                    candidates,
+                    public_key_hex: encode_hex(&keypair.public().encode_protobuf()),
+                    signature_hex: encode_hex(&sig),
+                })?
+                .into(),
+            ))
+            .await?;
+            let Some(Ok(Message::Text(reply))) = ws.next().await else {
+                return Err("expected register response".into());
+            };
+            Ok((peer_id, decode_json_bounded(reply.as_str())?))
+        }
+
         // 2. Подключаем двух WebSocket-клиентов.
         let ws_url = format!("ws://{}", server.ws_addr);
         let (mut ws_a, _) = connect_async(&ws_url).await?;
         let (mut ws_b, _) = connect_async(&ws_url).await?;
+        let key_a = libp2p_identity::Keypair::generate_ed25519();
+        let key_b = libp2p_identity::Keypair::generate_ed25519();
 
-        ws_a.send(Message::Text(
-            encode_json_bounded(&ClientMessage::Register {
-                protocol_version: SIGNALING_PROTOCOL_VERSION,
-                peer_id: "peer-a".into(),
-                candidates: vec!["/ip4/127.0.0.1/tcp/5001".into()],
-            })?
-            .into(),
-        ))
+        let (peer_a, reg_a) = register_with_challenge(
+            &mut ws_a,
+            &key_a,
+            None,
+            vec!["/ip4/127.0.0.1/tcp/5001".into()],
+        )
         .await?;
-        ws_b.send(Message::Text(
-            encode_json_bounded(&ClientMessage::Register {
-                protocol_version: SIGNALING_PROTOCOL_VERSION,
-                peer_id: "peer-b".into(),
-                candidates: vec!["/ip4/127.0.0.1/tcp/5002".into()],
-            })?
-            .into(),
-        ))
+        let (peer_b, reg_b) = register_with_challenge(
+            &mut ws_b,
+            &key_b,
+            None,
+            vec!["/ip4/127.0.0.1/tcp/5002".into()],
+        )
         .await?;
-
-        let Some(Ok(Message::Text(reg_a))) = ws_a.next().await else {
-            return Err("expected register response A".into());
-        };
-        let Some(Ok(Message::Text(reg_b))) = ws_b.next().await else {
-            return Err("expected register response B".into());
-        };
         let ServerMessage::Registered {
             udp_echo_port: port_a,
             ..
-        } = decode_json_bounded(reg_a.as_str())?
+        } = reg_a
         else {
             return Err("expected Registered A".into());
         };
-        let ServerMessage::Registered { code: code_b, .. } = decode_json_bounded(reg_b.as_str())?
-        else {
+        let ServerMessage::Registered { code: code_b, .. } = reg_b else {
             return Err("expected Registered B".into());
         };
         assert_eq!(port_a, Some(server.udp_addr.port()));
@@ -828,12 +1117,26 @@ mod tests {
         };
         assert!(matches!(
             decode_json_bounded::<ServerMessage>(punch_a.as_str())?,
-            ServerMessage::PunchCommand { peer_id, .. } if peer_id == "peer-b"
+            ServerMessage::PunchCommand { peer_id, .. } if peer_id == peer_b
         ));
         assert!(matches!(
             decode_json_bounded::<ServerMessage>(punch_b.as_str())?,
-            ServerMessage::PunchCommand { peer_id, .. } if peer_id == "peer-a"
+            ServerMessage::PunchCommand { peer_id, .. } if peer_id == peer_a
         ));
+
+        // Попытка подмены чужого PeerId должна быть отклонена.
+        let (mut ws_attacker, _) = connect_async(&ws_url).await?;
+        let key_attacker = libp2p_identity::Keypair::generate_ed25519();
+        let (_, spoof_reply) =
+            register_with_challenge(&mut ws_attacker, &key_attacker, Some(&peer_b), vec![]).await?;
+        assert!(matches!(
+            spoof_reply,
+            ServerMessage::Error {
+                code: SignalingErrorCode::InvalidRequest,
+                ..
+            }
+        ));
+        let _ = ws_attacker.close(None).await;
 
         // Проверка лимита размера сообщения (> 64 KiB) на сервере.
         let oversized = "x".repeat(MAX_SIGNALING_MESSAGE_BYTES + 256);
@@ -852,7 +1155,45 @@ mod tests {
         Ok(())
     }
 
-    /// Проверяет поддержку `--trust-proxy` (`X-Forwarded-For` от loopback) и ошибку при отсутствии TLS-файла.
+    async fn register_test_ws_peer<S>(
+        ws: &mut tokio_tungstenite::WebSocketStream<S>,
+        keypair: &libp2p_identity::Keypair,
+        candidates: Vec<String>,
+    ) -> Result<(String, ServerMessage), Box<dyn std::error::Error>>
+    where
+        S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    {
+        let Some(Ok(Message::Text(chal_text))) = ws.next().await else {
+            return Err("expected Challenge frame".into());
+        };
+        let ServerMessage::Challenge { nonce_hex, .. } = decode_json_bounded(chal_text.as_str())?
+        else {
+            return Err("expected ServerMessage::Challenge".into());
+        };
+        let nonce: [u8; REGISTER_CHALLENGE_LEN] = decode_hex(&nonce_hex)?
+            .try_into()
+            .map_err(|_| "bad nonce len")?;
+        let peer_id = keypair.public().to_peer_id().to_base58();
+        let payload = build_register_proof_payload(&nonce, &peer_id);
+        let sig = keypair.sign(&payload)?;
+        ws.send(Message::Text(
+            encode_json_bounded(&ClientMessage::Register {
+                protocol_version: SIGNALING_PROTOCOL_VERSION,
+                peer_id: peer_id.clone(),
+                candidates,
+                public_key_hex: encode_hex(&keypair.public().encode_protobuf()),
+                signature_hex: encode_hex(&sig),
+            })?
+            .into(),
+        ))
+        .await?;
+        let Some(Ok(Message::Text(reply))) = ws.next().await else {
+            return Err("expected Registered message".into());
+        };
+        Ok((peer_id, decode_json_bounded(reply.as_str())?))
+    }
+
+    /// Проверяет поддержку `--trust-proxy` (`X-Forwarded-For` от loopback, в т.ч. нескольких заголовков) и ошибку при отсутствии TLS-файла.
     #[tokio::test]
     async fn honors_trust_proxy_from_loopback_and_rejects_missing_tls()
     -> Result<(), Box<dyn std::error::Error>> {
@@ -882,26 +1223,17 @@ mod tests {
         .await?;
 
         let mut req = format!("ws://{}", server.ws_addr).into_client_request()?;
-        req.headers_mut().insert(
+        req.headers_mut()
+            .append("x-forwarded-for", HeaderValue::from_static("198.51.100.1"));
+        req.headers_mut().append(
             "x-forwarded-for",
             HeaderValue::from_static("10.0.0.1, 203.0.113.42"),
         );
         let (mut ws, _) = connect_async(req).await?;
-        ws.send(Message::Text(
-            encode_json_bounded(&ClientMessage::Register {
-                protocol_version: SIGNALING_PROTOCOL_VERSION,
-                peer_id: "proxied-peer".into(),
-                candidates: vec![],
-            })?
-            .into(),
-        ))
-        .await?;
-
-        let Some(Ok(Message::Text(reply))) = ws.next().await else {
-            return Err("expected Registered message".into());
-        };
+        let key = libp2p_identity::Keypair::generate_ed25519();
+        let (_, reply) = register_test_ws_peer(&mut ws, &key, vec![]).await?;
         assert!(matches!(
-            decode_json_bounded::<ServerMessage>(reply.as_str())?,
+            reply,
             ServerMessage::Registered {
                 observed_ip: Some(ip),
                 ..
@@ -928,44 +1260,21 @@ mod tests {
         let ws_url = format!("ws://{}", server.ws_addr);
         let (mut ws_a, _) = connect_async(&ws_url).await?;
         let (mut ws_b, _) = connect_async(&ws_url).await?;
+        let key_a = libp2p_identity::Keypair::generate_ed25519();
+        let key_b = libp2p_identity::Keypair::generate_ed25519();
 
-        ws_a.send(Message::Text(
-            encode_json_bounded(&ClientMessage::Register {
-                protocol_version: SIGNALING_PROTOCOL_VERSION,
-                peer_id: "peer-a".into(),
-                candidates: vec!["/ip4/127.0.0.1/tcp/6101".into()],
-            })?
-            .into(),
-        ))
-        .await?;
-        ws_b.send(Message::Text(
-            encode_json_bounded(&ClientMessage::Register {
-                protocol_version: SIGNALING_PROTOCOL_VERSION,
-                peer_id: "peer-b".into(),
-                candidates: vec!["/ip4/127.0.0.1/tcp/6102".into()],
-            })?
-            .into(),
-        ))
-        .await?;
-
-        let Some(Ok(Message::Text(reg_a))) = ws_a.next().await else {
-            return Err("expected register response A".into());
-        };
-        let Some(Ok(Message::Text(reg_b))) = ws_b.next().await else {
-            return Err("expected register response B".into());
-        };
-        assert!(matches!(
-            decode_json_bounded::<ServerMessage>(reg_a.as_str())?,
-            ServerMessage::Registered { .. }
-        ));
-        assert!(matches!(
-            decode_json_bounded::<ServerMessage>(reg_b.as_str())?,
-            ServerMessage::Registered { .. }
-        ));
+        let (peer_a, reg_a) =
+            register_test_ws_peer(&mut ws_a, &key_a, vec!["/ip4/127.0.0.1/tcp/6101".into()])
+                .await?;
+        let (peer_b, reg_b) =
+            register_test_ws_peer(&mut ws_b, &key_b, vec!["/ip4/127.0.0.1/tcp/6102".into()])
+                .await?;
+        assert!(matches!(reg_a, ServerMessage::Registered { .. }));
+        assert!(matches!(reg_b, ServerMessage::Registered { .. }));
 
         ws_a.send(Message::Text(
             encode_json_bounded(&ClientMessage::RepunchByPeerId {
-                target_peer_id: "peer-b".into(),
+                target_peer_id: peer_b.clone(),
             })?
             .into(),
         ))
@@ -979,11 +1288,11 @@ mod tests {
         };
         assert!(matches!(
             decode_json_bounded::<ServerMessage>(punch_a.as_str())?,
-            ServerMessage::PunchCommand { peer_id, .. } if peer_id == "peer-b"
+            ServerMessage::PunchCommand { peer_id, .. } if peer_id == peer_b
         ));
         assert!(matches!(
             decode_json_bounded::<ServerMessage>(punch_b.as_str())?,
-            ServerMessage::PunchCommand { peer_id, .. } if peer_id == "peer-a"
+            ServerMessage::PunchCommand { peer_id, .. } if peer_id == peer_a
         ));
 
         let _ = ws_a.close(None).await;
@@ -1016,21 +1325,10 @@ mod tests {
             HeaderValue::from_static("for=198.51.100.1, for=\"[2001:db8::1]:443\";proto=https"),
         );
         let (mut ws_fwd, _) = connect_async(req_fwd).await?;
-        ws_fwd
-            .send(Message::Text(
-                encode_json_bounded(&ClientMessage::Register {
-                    protocol_version: SIGNALING_PROTOCOL_VERSION,
-                    peer_id: "fwd-peer".into(),
-                    candidates: vec![],
-                })?
-                .into(),
-            ))
-            .await?;
-        let Some(Ok(Message::Text(reply_fwd))) = ws_fwd.next().await else {
-            return Err("expected Registered".into());
-        };
+        let key_fwd = libp2p_identity::Keypair::generate_ed25519();
+        let (_, reply_fwd) = register_test_ws_peer(&mut ws_fwd, &key_fwd, vec![]).await?;
         assert!(matches!(
-            decode_json_bounded::<ServerMessage>(reply_fwd.as_str())?,
+            reply_fwd,
             ServerMessage::Registered {
                 observed_ip: Some(ip),
                 ..
@@ -1052,21 +1350,10 @@ mod tests {
             .headers_mut()
             .insert("x-forwarded-for", HeaderValue::from_static("198.51.100.77"));
         let (mut ws_spoof, _) = connect_async(req_spoof).await?;
-        ws_spoof
-            .send(Message::Text(
-                encode_json_bounded(&ClientMessage::Register {
-                    protocol_version: SIGNALING_PROTOCOL_VERSION,
-                    peer_id: "untrusted-peer".into(),
-                    candidates: vec![],
-                })?
-                .into(),
-            ))
-            .await?;
-        let Some(Ok(Message::Text(reply_spoof))) = ws_spoof.next().await else {
-            return Err("expected Registered".into());
-        };
+        let key_spoof = libp2p_identity::Keypair::generate_ed25519();
+        let (_, reply_spoof) = register_test_ws_peer(&mut ws_spoof, &key_spoof, vec![]).await?;
         assert!(matches!(
-            decode_json_bounded::<ServerMessage>(reply_spoof.as_str())?,
+            reply_spoof,
             ServerMessage::Registered {
                 observed_ip: Some(ip),
                 ..

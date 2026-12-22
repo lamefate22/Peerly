@@ -495,8 +495,12 @@ impl CoreState {
                 self.publish_snapshot();
             }
             SignalingEvent::ObservedPublicIp(ip) => {
+                if !signaling::is_public_ip(ip) {
+                    tracing::debug!(%ip, "Ignoring non-public observed IP from signaling");
+                    return;
+                }
                 if self.observed_public_ip != Some(ip) {
-                    tracing::info!(%ip, public = signaling::is_public_ip(ip), "Observed IP updated from signaling");
+                    tracing::info!(%ip, "Observed public IP updated from signaling");
                     self.observed_public_ip = Some(ip);
                     self.recompute_nat_status();
                     self.push_signaling_candidates();
@@ -505,10 +509,19 @@ impl CoreState {
             }
             SignalingEvent::UdpProbeResult(observation) => {
                 let ip = observation.observed_addr.ip();
-                let changed = self.observed_public_ip != Some(ip)
-                    || self.udp_port_preserved != Some(observation.port_preserved);
-                if changed {
-                    self.observed_public_ip = Some(ip);
+                let next_ip = signaling::is_public_ip(ip).then_some(ip);
+                let ip_changed = next_ip.is_some() && self.observed_public_ip != next_ip;
+                let nat_changed = self.udp_port_preserved != Some(observation.port_preserved);
+                if ip_changed || nat_changed {
+                    tracing::info!(
+                        observed_addr = %observation.observed_addr,
+                        port_preserved = observation.port_preserved,
+                        public = next_ip.is_some(),
+                        "UDP echo probe result applied"
+                    );
+                    if let Some(valid_ip) = next_ip {
+                        self.observed_public_ip = Some(valid_ip);
+                    }
                     self.udp_port_preserved = Some(observation.port_preserved);
                     self.recompute_nat_status();
                     self.push_signaling_candidates();

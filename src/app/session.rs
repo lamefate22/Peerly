@@ -386,6 +386,21 @@ impl OutgoingSession {
 
         self.stage = OutgoingStage::Transferring;
         self.current_file_index = file_index;
+        // Пропущенные и уже принятые при докачке чанки учтены в accept_with_resume;
+        // повторный запрос такого чанка не должен двигать прогресс вперёд.
+        let already_accounted = match entry.resume_state {
+            FileResumeState::SkipVerified => true,
+            FileResumeState::Partial { completed_chunks } => chunk_index < completed_chunks,
+            FileResumeState::Fresh => false,
+        };
+        if already_accounted {
+            tracing::debug!(
+                file_index,
+                chunk_index,
+                "Ignoring already-resumed chunk in outgoing progress counter"
+            );
+            return Ok(());
+        }
         let is_forward_progress = self
             .last_served_cursor
             .is_none_or(|prev| (file_index, chunk_index) > prev);
@@ -667,8 +682,8 @@ impl IncomingSession {
         batch_hash: [u8; 32],
         offer_entries: Vec<OfferEntry>,
     ) -> Result<Self, PeerlyError> {
+        validate_file_name(&root_label)?;
         let entries = if offer_entries.is_empty() {
-            validate_file_name(&root_label)?;
             vec![SessionEntry {
                 file_size: total_bytes,
                 total_chunks: 0,
@@ -1676,6 +1691,55 @@ mod tests {
             IncomingStep::FinalizeFile { file_index: 2 }
         );
         assert!(inc.mark_file_completed(2)?.is_none());
+        Ok(())
+    }
+
+    /// Проверяет, что повторный запрос пропущенного (`SkipVerified`) или уже докачанного (`Partial`)
+    /// чанка не увеличивает счётчики `OutgoingSession` и не позволяет пройти `mark_completed()` досрочно.
+    #[test]
+    fn outgoing_resume_ignores_already_accounted_chunks() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let peer = PeerId::random();
+        let mut out = OutgoingSession::new_preparing(
+            Uuid::new_v4(),
+            peer,
+            PathBuf::from("done.bin"),
+            "pack".into(),
+        );
+        let batch = PreparedBatch {
+            root_label: "pack".into(),
+            total_bytes: 12,
+            batch_hash: [0x33; 32],
+            entries: vec![
+                crate::storage::manifest::PreparedSourceEntry {
+                    file_size: 4,
+                    file_hash: [0x11; 32],
+                    source_path: PathBuf::from("done.bin"),
+                    relative_path: "pack/done.bin".into(),
+                },
+                crate::storage::manifest::PreparedSourceEntry {
+                    file_size: 8,
+                    file_hash: [0x22; 32],
+                    source_path: PathBuf::from("partial.bin"),
+                    relative_path: "pack/partial.bin".into(),
+                },
+            ],
+        };
+        out.mark_batch_offer_sent(batch)?;
+        out.accept_and_prepare_with_resume(4, &[RESUME_STATE_SKIPPED, 1])?;
+        assert_eq!(out.chunks_sent, 2);
+        assert_eq!(out.total_chunks, 3);
+
+        // Повторный запрос пропущенного и уже принятого чанка не должен двигать прогресс.
+        out.record_chunk_served_in_file(0, 0, 4)?;
+        out.record_chunk_served_in_file(1, 0, 4)?;
+        assert_eq!(out.chunks_sent, 2);
+        assert!(out.mark_completed().is_err());
+
+        // Только реальный оставшийся чанк завершает сессию.
+        out.record_chunk_served_in_file(1, 1, 4)?;
+        assert_eq!(out.chunks_sent, 3);
+        out.mark_completed()?;
         Ok(())
     }
 }

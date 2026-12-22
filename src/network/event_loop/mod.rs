@@ -16,7 +16,7 @@ use super::signaling::{self, SignalingCommand, SignalingEvent};
 #[cfg(test)]
 use super::swarm::REQUEST_TIMEOUT;
 use super::swarm::{PeerlyBehaviour, PeerlyBehaviourEvent};
-use super::upnp::{self, UpnpCommand, UpnpEvent};
+use super::upnp::{self, UpnpEvent};
 use crate::app::handle::{
     AppCommand, AppSnapshot, NatStatus, SignalingStatus, TransferDirection, TransferStage,
     build_updated_config, resolve_effective_download_dir, validate_direct_peer_address,
@@ -58,8 +58,10 @@ use uuid::Uuid;
 const IO_EVENT_CAPACITY: usize = 32;
 /// Ёмкость каналов взаимодействия с клиентом signaling.
 const SIGNALING_CHANNEL_CAPACITY: usize = 128;
-/// Ёмкость каналов взаимодействия с фоновым воркером UPnP.
+/// Ёмкость канала событий от фонового воркера UPnP.
 const UPNP_CHANNEL_CAPACITY: usize = 16;
+/// Максимальное число неподтверждённых внешних адресов от `Identify`.
+const MAX_CANDIDATE_EXTERNAL_ADDRS: usize = 64;
 /// Таймаут застоя активной передачи (при отсутствии прогресса чанков в течение 60 секунд).
 const ACTIVE_TRANSFER_STALL_TIMEOUT: Duration = Duration::from_secs(60);
 /// Окно ожидания восстановления соединения при обрыве во время активной передачи.
@@ -84,6 +86,7 @@ pub struct CoreRunOptions {
     pub default_download_dir: PathBuf,
     pub config_store: Option<ConfigStore>,
     pub initial_notice: Option<String>,
+    pub signaling_keypair: Option<libp2p::identity::Keypair>,
     pub offer_timeout: Duration,
     pub reconnect_window: Duration,
     pub enable_upnp: bool,
@@ -98,6 +101,7 @@ impl CoreRunOptions {
             default_download_dir,
             config_store: None,
             initial_notice: None,
+            signaling_keypair: None,
             offer_timeout: REQUEST_TIMEOUT,
             reconnect_window: RECONNECT_GRACE_WINDOW,
             enable_upnp: false,
@@ -180,6 +184,13 @@ enum IoEvent {
     },
 }
 
+/// Источник подтверждения внешнего адреса узла.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ExternalAddrSources {
+    from_upnp: bool,
+    from_swarm: bool,
+}
+
 struct CoreState {
     swarm: Swarm<PeerlyBehaviour>,
     catalog: PeerCatalog,
@@ -188,6 +199,7 @@ struct CoreState {
     signaling_peers: HashMap<PeerId, Vec<Multiaddr>>,
     listen_addresses: Vec<Multiaddr>,
     confirmed_external_addresses: Vec<Multiaddr>,
+    confirmed_external_sources: HashMap<Multiaddr, ExternalAddrSources>,
     candidate_external_addresses: Vec<Multiaddr>,
     observed_public_ip: Option<IpAddr>,
     udp_port_preserved: Option<bool>,
@@ -218,7 +230,7 @@ struct CoreState {
     last_progress_snapshot_at: Option<Instant>,
     signaling_status: SignalingStatus,
     signaling_tx: mpsc::Sender<SignalingCommand>,
-    upnp_tx: Option<mpsc::Sender<UpnpCommand>>,
+    upnp_tx: Option<watch::Sender<Vec<Multiaddr>>>,
     last_notice: Option<String>,
     last_notice_seq: u64,
     settings_save_seq: u64,
@@ -264,6 +276,7 @@ impl CoreState {
             signaling_peers: HashMap::new(),
             listen_addresses: Vec::new(),
             confirmed_external_addresses: Vec::new(),
+            confirmed_external_sources: HashMap::new(),
             candidate_external_addresses: Vec::new(),
             observed_public_ip: None,
             udp_port_preserved: None,
@@ -400,7 +413,6 @@ impl CoreState {
             local_peer_id: *self.swarm.local_peer_id(),
             listen_addresses: self.listen_addresses.clone(),
             external_addresses: self.collect_snapshot_external_addresses(),
-            observed_public_ip: self.observed_public_ip,
             nat_status: self.nat_status,
             peers: AppSnapshot::collect_peers_with_sources(
                 &self.catalog,
@@ -493,14 +505,25 @@ impl CoreState {
         };
     }
 
+    /// Убирает суффикс `/p2p/<local_peer_id>` для канонической дедупликации адресов узла.
+    fn strip_local_peer_suffix(&self, addr: &Multiaddr) -> Multiaddr {
+        let local_peer = *self.swarm.local_peer_id();
+        let mut out = Multiaddr::empty();
+        for proto in addr.iter() {
+            match proto {
+                Protocol::P2p(id) if id == local_peer => continue,
+                other => out.push(other),
+            }
+        }
+        out
+    }
+
     fn push_upnp_mappings(&self) {
         let Some(upnp_tx) = self.upnp_tx.as_ref() else {
             return;
         };
-        if let Err(err) =
-            upnp_tx.try_send(UpnpCommand::EnsureMappings(self.listen_addresses.clone()))
-        {
-            tracing::debug!(%err, "Failed to enqueue UPnP mapping update");
+        if upnp_tx.send(self.listen_addresses.clone()).is_err() {
+            tracing::debug!("UPnP worker watch channel closed");
         }
     }
 
@@ -511,15 +534,26 @@ impl CoreState {
                 external_addr,
             } => {
                 tracing::info!(%local_addr, %external_addr, "UPnP mapped external address");
-                self.add_confirmed_external_addr(external_addr);
+                self.swarm.add_external_address(external_addr.clone());
+                self.add_confirmed_external_addr_from(external_addr, true);
             }
             UpnpEvent::Removed { external_addr } => {
                 tracing::info!(%external_addr, "UPnP external address removed");
-                self.confirmed_external_addresses
-                    .retain(|a| a != &external_addr);
-                self.recompute_nat_status();
-                self.push_signaling_candidates();
-                self.publish_snapshot();
+                let key = self.strip_local_peer_suffix(&external_addr);
+                let mut should_remove = false;
+                if let Some(sources) = self.confirmed_external_sources.get_mut(&key) {
+                    sources.from_upnp = false;
+                    if !sources.from_swarm {
+                        should_remove = true;
+                    }
+                }
+                if should_remove {
+                    self.confirmed_external_sources.remove(&key);
+                    self.confirmed_external_addresses.retain(|a| a != &key);
+                    self.recompute_nat_status();
+                    self.push_signaling_candidates();
+                    self.publish_snapshot();
+                }
             }
             UpnpEvent::GatewayNotFound => {
                 tracing::info!(
@@ -543,39 +577,64 @@ impl CoreState {
             &self.candidate_external_addresses,
             &self.listen_addresses,
         );
-        if candidates != self.last_published_candidates {
+        let changed = candidates != self.last_published_candidates;
+        if let Err(err) = self
+            .signaling_tx
+            .try_send(SignalingCommand::UpdateCandidates(candidates.clone()))
+        {
+            tracing::debug!(%err, "Failed to enqueue signaling candidate update");
+            return;
+        }
+        if changed {
             tracing::info!(
                 count = candidates.len(),
                 nat_status = ?self.nat_status,
                 ?candidates,
                 "Updated signaling candidates"
             );
-            self.last_published_candidates = candidates.clone();
-        }
-        if let Err(err) = self
-            .signaling_tx
-            .try_send(SignalingCommand::UpdateCandidates(candidates))
-        {
-            tracing::debug!(%err, "Failed to enqueue signaling candidate update");
+            self.last_published_candidates = candidates;
         }
     }
 
     fn is_valid_external_addr(addr: &Multiaddr) -> bool {
         !addr.iter().any(|p| match p {
             Protocol::P2pCircuit => true,
-            Protocol::Ip4(ip) => ip.is_unspecified(),
-            Protocol::Ip6(ip) => ip.is_unspecified(),
+            Protocol::Ip4(ip) => {
+                ip.is_unspecified() || ip.is_loopback() || ip.is_multicast() || ip.is_broadcast()
+            }
+            Protocol::Ip6(ip) => ip.is_unspecified() || ip.is_loopback() || ip.is_multicast(),
             _ => false,
         })
     }
 
     fn add_confirmed_external_addr(&mut self, addr: Multiaddr) {
+        self.add_confirmed_external_addr_from(addr, false);
+    }
+
+    fn add_confirmed_external_addr_from(&mut self, addr: Multiaddr, from_upnp: bool) {
         if !Self::is_valid_external_addr(&addr) {
             return;
         }
-        self.candidate_external_addresses.retain(|a| a != &addr);
-        if !self.confirmed_external_addresses.contains(&addr) {
-            self.confirmed_external_addresses.push(addr);
+        let canonical = self.strip_local_peer_suffix(&addr);
+        if canonical.is_empty() {
+            return;
+        }
+        let entry = self
+            .confirmed_external_sources
+            .entry(canonical.clone())
+            .or_insert(ExternalAddrSources {
+                from_upnp: false,
+                from_swarm: false,
+            });
+        if from_upnp {
+            entry.from_upnp = true;
+        } else {
+            entry.from_swarm = true;
+        }
+        self.candidate_external_addresses
+            .retain(|a| a != &canonical);
+        if !self.confirmed_external_addresses.contains(&canonical) {
+            self.confirmed_external_addresses.push(canonical);
             self.recompute_nat_status();
             self.push_signaling_candidates();
             self.publish_snapshot();
@@ -583,13 +642,20 @@ impl CoreState {
     }
 
     fn add_candidate_external_addr(&mut self, addr: Multiaddr) {
-        if !Self::is_valid_external_addr(&addr)
-            || self.confirmed_external_addresses.contains(&addr)
-            || self.candidate_external_addresses.contains(&addr)
+        if !Self::is_valid_external_addr(&addr) {
+            return;
+        }
+        let canonical = self.strip_local_peer_suffix(&addr);
+        if canonical.is_empty()
+            || self.confirmed_external_addresses.contains(&canonical)
+            || self.candidate_external_addresses.contains(&canonical)
         {
             return;
         }
-        self.candidate_external_addresses.push(addr);
+        if self.candidate_external_addresses.len() >= MAX_CANDIDATE_EXTERNAL_ADDRS {
+            self.candidate_external_addresses.remove(0);
+        }
+        self.candidate_external_addresses.push(canonical);
         self.push_signaling_candidates();
     }
 
@@ -1131,21 +1197,28 @@ pub async fn run_with_options(
 ) {
     let (io_tx, mut io_rx) = mpsc::channel(IO_EVENT_CAPACITY);
     let (sig_cmd_tx, sig_cmd_rx) = mpsc::channel(SIGNALING_CHANNEL_CAPACITY);
-    let (sig_evt_tx, mut sig_evt_rx) = mpsc::channel(SIGNALING_CHANNEL_CAPACITY);
-    let (upnp_evt_tx, mut upnp_evt_rx) = mpsc::channel(UPNP_CHANNEL_CAPACITY);
+    let (sig_evt_tx, sig_evt_rx) = mpsc::channel(SIGNALING_CHANNEL_CAPACITY);
+    let (upnp_evt_tx, upnp_evt_rx) = mpsc::channel(UPNP_CHANNEL_CAPACITY);
     let enable_upnp = options.enable_upnp;
 
-    let local_peer_id = *swarm.local_peer_id();
+    let signaling_keypair = options
+        .signaling_keypair
+        .clone()
+        .unwrap_or_else(libp2p::identity::Keypair::generate_ed25519);
     let history_path = options.app_dir.join(HISTORY_FILE_NAME);
     let mut state = CoreState::new(swarm, snapshots_tx, io_tx, sig_cmd_tx, options);
-    let upnp_task = if enable_upnp {
-        let (upnp_cmd_tx, upnp_cmd_rx) = mpsc::channel(UPNP_CHANNEL_CAPACITY);
-        state.upnp_tx = Some(upnp_cmd_tx);
-        Some(tokio::spawn(upnp::run_worker(upnp_cmd_rx, upnp_evt_tx)))
+    let (upnp_task, mut upnp_evt_rx) = if enable_upnp {
+        let (upnp_addrs_tx, upnp_addrs_rx) = watch::channel(Vec::new());
+        state.upnp_tx = Some(upnp_addrs_tx);
+        (
+            Some(tokio::spawn(upnp::run_worker(upnp_addrs_rx, upnp_evt_tx))),
+            Some(upnp_evt_rx),
+        )
     } else {
         drop(upnp_evt_tx);
-        None
+        (None, None)
     };
+    let mut sig_evt_rx = Some(sig_evt_rx);
     let history_limit = state.active_config.general.history_limit;
     let initial_history = match load_history(&history_path, history_limit).await {
         Ok(entries) => entries,
@@ -1158,7 +1231,7 @@ pub async fn run_with_options(
     let sig_url = state.active_config.network.signaling_url.clone();
     let allow_insecure = state.active_config.network.allow_insecure_ws;
     let sig_task = tokio::spawn(signaling::run_client(
-        local_peer_id,
+        signaling_keypair,
         sig_url,
         allow_insecure,
         Vec::new(),
@@ -1191,14 +1264,26 @@ pub async fn run_with_options(
                     state.handle_io_event(event);
                 }
             }
-            sig_event = sig_evt_rx.recv() => {
-                if let Some(event) = sig_event {
-                    state.handle_signaling_event(event);
+            sig_event = async {
+                match sig_evt_rx.as_mut() {
+                    Some(rx) => rx.recv().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                match sig_event {
+                    Some(event) => state.handle_signaling_event(event),
+                    None => sig_evt_rx = None,
                 }
             }
-            upnp_event = upnp_evt_rx.recv() => {
-                if let Some(event) = upnp_event {
-                    state.handle_upnp_event(event);
+            upnp_event = async {
+                match upnp_evt_rx.as_mut() {
+                    Some(rx) => rx.recv().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                match upnp_event {
+                    Some(event) => state.handle_upnp_event(event),
+                    None => upnp_evt_rx = None,
                 }
             }
             _ = async {
@@ -1217,23 +1302,11 @@ pub async fn run_with_options(
         chunker.flush_and_release().await;
     }
     let sig_tx = state.signaling_tx.clone();
-    let upnp_tx = state.upnp_tx.take();
-    // Освобождаем состояние до ожидания фоновых задач, чтобы закрытие каналов гарантированно разблокировало воркеры.
+    // Освобождаем состояние (включая watch::Sender для UPnP) до ожидания фоновых задач,
+    // чтобы закрытие каналов гарантированно разблокировало воркеры.
     drop(state);
-    if let Some(upnp_tx) = upnp_tx {
-        if tokio::time::timeout(
-            Duration::from_millis(250),
-            upnp_tx.send(UpnpCommand::Shutdown),
-        )
-        .await
-        .is_err()
-        {
-            tracing::debug!("Timed out sending shutdown to UPnP worker; closing channel");
-        }
-        drop(upnp_tx);
-    }
     if let Some(task) = upnp_task
-        && tokio::time::timeout(Duration::from_secs(3), task)
+        && tokio::time::timeout(Duration::from_secs(7), task)
             .await
             .is_err()
     {

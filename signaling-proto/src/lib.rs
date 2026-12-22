@@ -7,7 +7,16 @@ use thiserror::Error;
 use url::Url;
 
 /// Версия протокола обмена между клиентом Peerly и сервером-регистратором.
-pub const SIGNALING_PROTOCOL_VERSION: u16 = 1;
+pub const SIGNALING_PROTOCOL_VERSION: u16 = 2;
+
+/// Длина случайного challenge nonce (байт) для доказательства владения `PeerId`.
+pub const REGISTER_CHALLENGE_LEN: usize = 32;
+
+/// Максимальная длина protobuf-кодирования публичного ключа в `Register`.
+pub const MAX_PUBLIC_KEY_PROTO_LEN: usize = 256;
+
+/// Максимальная длина криптографической подписи в `Register`.
+pub const MAX_SIGNATURE_LEN: usize = 256;
 
 /// Максимальный размер одного WebSocket-сообщения (64 KiB).
 pub const MAX_SIGNALING_MESSAGE_BYTES: usize = 64 * 1024;
@@ -37,6 +46,8 @@ pub enum SignalingProtoError {
     MessageTooLarge { size: usize },
     #[error("Invalid registration code format (expected XXXX-XXXX-XXXX).")]
     InvalidCode,
+    #[error("Invalid registration proof encoding or length.")]
+    InvalidHex,
     #[error("Invalid signaling JSON payload: {0}.")]
     InvalidJson(String),
     #[error("Too many candidates ({count}); maximum allowed is {MAX_CANDIDATES}.")]
@@ -70,11 +81,13 @@ pub enum SignalingErrorCode {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ClientMessage {
-    /// Регистрация запущенного узла для получения временного кода.
+    /// Регистрация запущенного узла для получения временного кода (с подписью серверного challenge).
     Register {
         peer_id: String,
         candidates: Vec<String>,
         protocol_version: u16,
+        public_key_hex: String,
+        signature_hex: String,
     },
     /// Обновление списка собственных адресных кандидатов (например, после UPnP или UDP-зонда).
     UpdateCandidates { candidates: Vec<String> },
@@ -90,6 +103,11 @@ pub enum ClientMessage {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ServerMessage {
+    /// Одноразовый challenge от сервера для криптографического подтверждения владения `PeerId`.
+    Challenge {
+        protocol_version: u16,
+        nonce_hex: String,
+    },
     /// Подтверждение регистрации и выданный криптостойкий код.
     Registered {
         protocol_version: u16,
@@ -122,7 +140,7 @@ pub fn encode_code(random_bytes: &[u8; CODE_LENGTH]) -> String {
         if idx > 0 && idx % 4 == 0 {
             out.push('-');
         }
-        let symbol = CODE_ALPHABET[(byte & 0x1F) as usize] as char;
+        let symbol = char::from(CODE_ALPHABET[usize::from(byte & 0x1F)]);
         out.push(symbol);
     }
     out
@@ -257,16 +275,73 @@ pub fn validate_signaling_url(
     }
 }
 
+/// Формирует domain-separated сообщение для подписи клиентом при регистрации (`v2`).
+pub fn build_register_proof_payload(
+    nonce: &[u8; REGISTER_CHALLENGE_LEN],
+    peer_id: &str,
+) -> Vec<u8> {
+    const DOMAIN: &[u8] = b"peerly-signaling-register-v2\0";
+    let mut out = Vec::with_capacity(DOMAIN.len() + nonce.len() + peer_id.len());
+    out.extend_from_slice(DOMAIN);
+    out.extend_from_slice(nonce);
+    out.extend_from_slice(peer_id.as_bytes());
+    out
+}
+
+/// Кодирует срез байт в строку нижнего регистра hex.
+pub fn encode_hex(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len().saturating_mul(2));
+    for &b in bytes {
+        out.push(char::from(HEX[usize::from(b >> 4)]));
+        out.push(char::from(HEX[usize::from(b & 0x0f)]));
+    }
+    out
+}
+
+/// Декодирует hex-строку в вектор байт (с проверкой чётной длины и алфавита).
+pub fn decode_hex(raw: &str) -> Result<Vec<u8>, SignalingProtoError> {
+    if !raw.len().is_multiple_of(2) || !raw.is_ascii() {
+        return Err(SignalingProtoError::InvalidHex);
+    }
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len() / 2);
+    let mut i = 0;
+    while i < bytes.len() {
+        let hi = decode_hex_nibble(bytes[i])?;
+        let lo = decode_hex_nibble(bytes[i + 1])?;
+        out.push((hi << 4) | lo);
+        i += 2;
+    }
+    Ok(out)
+}
+
+fn decode_hex_nibble(b: u8) -> Result<u8, SignalingProtoError> {
+    match b {
+        b'0'..=b'9' => Ok(b - b'0'),
+        b'a'..=b'f' => Ok(10 + (b - b'a')),
+        b'A'..=b'F' => Ok(10 + (b - b'A')),
+        _ => Err(SignalingProtoError::InvalidHex),
+    }
+}
+
 /// Возвращает `true`, если хост является loopback/localhost или частным LAN-адресом.
 pub fn is_local_or_private_host(host: &str) -> bool {
     let clean = host.trim_start_matches('[').trim_end_matches(']');
-    if clean.eq_ignore_ascii_case("localhost") || clean.ends_with(".local") {
+    if clean.eq_ignore_ascii_case("localhost")
+        || clean
+            .get(clean.len().saturating_sub(6)..)
+            .is_some_and(|suffix| suffix.eq_ignore_ascii_case(".local"))
+    {
         return true;
     }
 
     match clean.parse::<IpAddr>() {
         Ok(IpAddr::V4(v4)) => v4.is_loopback() || v4.is_private() || v4.is_link_local(),
         Ok(IpAddr::V6(v6)) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return mapped.is_loopback() || mapped.is_private() || mapped.is_link_local();
+            }
             v6.is_loopback() || v6.is_unicast_link_local() || (v6.segments()[0] & 0xFE00) == 0xFC00
         }
         Err(_) => false,
@@ -435,6 +510,8 @@ mod tests {
             protocol_version: SIGNALING_PROTOCOL_VERSION,
             peer_id: "x".repeat(MAX_SIGNALING_MESSAGE_BYTES + 128),
             candidates: vec![],
+            public_key_hex: String::new(),
+            signature_hex: String::new(),
         };
         assert!(matches!(
             encode_json_bounded(&huge_payload),

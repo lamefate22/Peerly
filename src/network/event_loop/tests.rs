@@ -17,10 +17,11 @@ async fn spawn_test_node(download_dir: PathBuf) -> Result<TestNode, Box<dyn std:
 }
 
 async fn spawn_test_node_with_options(
-    options: CoreRunOptions,
+    mut options: CoreRunOptions,
 ) -> Result<TestNode, Box<dyn std::error::Error>> {
     let keypair = Keypair::generate_ed25519();
     let peer_id = keypair.public().to_peer_id();
+    options.signaling_keypair = Some(keypair.clone());
     let mut swarm = build_swarm(keypair, "0.1.0-test")?;
     let listen: Multiaddr = "/ip4/127.0.0.1/tcp/0".parse()?;
     let quic_listen: Multiaddr = "/ip4/127.0.0.1/udp/0/quic-v1".parse()?;

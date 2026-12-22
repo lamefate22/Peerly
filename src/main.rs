@@ -57,9 +57,10 @@ fn main() -> Result<(), errors::PeerlyError> {
         None => paths::AppPaths::from_mode(initial_config.general.app_directory_mode)?,
     };
     let version = env!("CARGO_PKG_VERSION");
-    // При запуске GUI двойным кликом без терминала пишем логи только в файл, без слоя stderr.
-    let enable_stderr = args.headless || std::io::stderr().is_terminal();
-    let _guard = log::initialize_logger(&dirs.app_logs_dir, enable_stderr)?;
+    // При запуске GUI/CLI без прикреплённого терминала пишем логи только в файл, без слоя stderr.
+    let stderr_is_terminal = std::io::stderr().is_terminal();
+    let _guard =
+        log::initialize_logger(&dirs.app_logs_dir, stderr_is_terminal, stderr_is_terminal)?;
 
     tracing::info!(
         data_dir = %dirs.app_dir.display(),
@@ -70,6 +71,7 @@ fn main() -> Result<(), errors::PeerlyError> {
     let identity = load_or_create_identity(&dirs.app_dir)?;
     tracing::info!(peer_id = %identity.peer_id(), "Identity loaded");
     let (keypair, local_peer_id) = identity.into_parts();
+    let signaling_keypair = keypair.clone();
 
     // Входим в Tokio runtime до build_swarm, так как mdns::tokio::Behaviour требует активный reactor.
     let rt_guard = runtime.enter();
@@ -93,6 +95,7 @@ fn main() -> Result<(), errors::PeerlyError> {
             default_download_dir: download_dir,
             config_store: Some(config_store),
             initial_notice,
+            signaling_keypair: Some(signaling_keypair),
             offer_timeout: REQUEST_TIMEOUT,
             reconnect_window: network::event_loop::RECONNECT_GRACE_WINDOW,
             enable_upnp: true,
@@ -145,10 +148,19 @@ fn bind_swarm_listeners(
             addr
         }
         None => match &config.network.listen_addr {
-            Some(raw) => raw
-                .trim()
-                .parse::<Multiaddr>()
-                .map_err(|err| errors::Network::Listen(err.into()))?,
+            Some(raw) => {
+                let parsed = raw
+                    .trim()
+                    .parse::<Multiaddr>()
+                    .map_err(|err| errors::Network::Listen(err.into()))?;
+                if has_relay_component(&parsed) {
+                    return Err(errors::Network::Listen(
+                        "relay listen addresses (p2p-circuit) are not supported".into(),
+                    )
+                    .into());
+                }
+                parsed
+            }
             None => DEFAULT_LISTEN_ADDR
                 .parse::<Multiaddr>()
                 .map_err(|err| errors::Network::Listen(err.into()))?,

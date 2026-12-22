@@ -54,9 +54,9 @@ enum AppError {
 }
 
 fn main() -> Result<(), AppError> {
-    tracing_subscriber::fmt()
-        .with_max_level(tracing::Level::INFO)
-        .init();
+    let env_filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
+    tracing_subscriber::fmt().with_env_filter(env_filter).init();
 
     let args = Args::parse();
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -93,13 +93,49 @@ fn main() -> Result<(), AppError> {
             "Peerly signaling registrar started"
         );
 
+        wait_for_shutdown_signal().await;
+
+        running.shutdown().await;
+        Ok(())
+    })
+}
+
+/// Ожидает сигнал остановки (`SIGINT` на всех платформах и `SIGTERM` на Unix).
+async fn wait_for_shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        match signal(SignalKind::terminate()) {
+            Ok(mut term) => {
+                tokio::select! {
+                    res = tokio::signal::ctrl_c() => {
+                        if let Err(err) = res {
+                            tracing::warn!(%err, "Failed to listen for Ctrl+C");
+                        } else {
+                            tracing::info!("Shutdown signal received (SIGINT)");
+                        }
+                    }
+                    _ = term.recv() => {
+                        tracing::info!("Shutdown signal received (SIGTERM)");
+                    }
+                }
+            }
+            Err(err) => {
+                tracing::warn!(%err, "Failed to install SIGTERM handler; falling back to Ctrl+C");
+                if let Err(ctrl_err) = tokio::signal::ctrl_c().await {
+                    tracing::warn!(%ctrl_err, "Failed to listen for Ctrl+C");
+                } else {
+                    tracing::info!("Shutdown signal received (SIGINT)");
+                }
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
         if let Err(err) = tokio::signal::ctrl_c().await {
             tracing::warn!(%err, "Failed to listen for Ctrl+C");
         } else {
             tracing::info!("Shutdown signal received");
         }
-
-        running.shutdown().await;
-        Ok(())
-    })
+    }
 }
