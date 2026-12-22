@@ -69,6 +69,12 @@ pub struct ThemeColorsSpec {
     pub danger: String,
     /// Цвет текста на фоне `danger`.
     pub danger_foreground: String,
+    /// Необязательный информационный акцентный цвет (используется для иконок/бейджей сети и прогресса).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accent_info: Option<String>,
+    /// Необязательный альтернативный акцентный цвет (используется для иконок пиров/файлов).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accent_alt: Option<String>,
 }
 
 impl Default for ThemeColorsSpec {
@@ -172,6 +178,8 @@ impl ThemeSpec {
                 warning: "#d29922".into(),
                 danger: "#da3633".into(),
                 danger_foreground: "#ffffff".into(),
+                accent_info: None,
+                accent_alt: None,
             },
         }
     }
@@ -215,14 +223,24 @@ impl ThemeSpec {
 
     /// Преобразует строковые hex-цвета в готовые цвета GPUI с проверкой формата.
     pub fn resolve(&self, source_path: &Path) -> Result<ResolvedTheme, PeerlyError> {
-        if let Some(family) = &self.font_family
-            && family.trim().is_empty()
-        {
-            return Err(App::InvalidTheme {
-                path: source_path.to_path_buf(),
-                reason: "font_family must not be empty".into(),
+        if let Some(family) = &self.font_family {
+            if family.trim().is_empty() {
+                return Err(App::InvalidTheme {
+                    path: source_path.to_path_buf(),
+                    reason: "font_family must not be empty".into(),
+                }
+                .into());
             }
-            .into());
+            if !family
+                .trim()
+                .eq_ignore_ascii_case(EMBEDDED_MONO_FONT_FAMILY)
+            {
+                tracing::warn!(
+                    path = %source_path.display(),
+                    requested_font = %family,
+                    "Custom theme font_family is ignored; Peerly enforces embedded JetBrains Mono"
+                );
+            }
         }
         // Весь интерфейс Peerly использует только вшитый шрифт JetBrains Mono из assets/.
         let font_family = EMBEDDED_MONO_FONT_FAMILY.to_string();
@@ -283,7 +301,29 @@ impl ThemeSpec {
                 "danger_foreground",
                 source_path,
             )?,
+            accent_info: match &c.accent_info {
+                Some(raw) => parse_hex_color(raw, "accent_info", source_path)?,
+                None => default_accent_info(self.mode),
+            },
+            accent_alt: match &c.accent_alt {
+                Some(raw) => parse_hex_color(raw, "accent_alt", source_path)?,
+                None => default_accent_alt(self.mode),
+            },
         })
+    }
+}
+
+fn default_accent_info(mode: ThemeKind) -> Hsla {
+    match mode {
+        ThemeKind::Dark => rgba(0x3b82f6ff).into(),
+        ThemeKind::Light => rgba(0x0969daff).into(),
+    }
+}
+
+fn default_accent_alt(mode: ThemeKind) -> Hsla {
+    match mode {
+        ThemeKind::Dark => rgba(0x06b6d4ff).into(),
+        ThemeKind::Light => rgba(0x0891b2ff).into(),
     }
 }
 
@@ -330,6 +370,10 @@ pub struct ResolvedTheme {
     pub danger: Hsla,
     /// Цвет текста поверх `danger`.
     pub danger_foreground: Hsla,
+    /// Информационный акцентный цвет (`theme.colors.blue`).
+    pub accent_info: Hsla,
+    /// Альтернативный акцентный цвет (`theme.colors.cyan`).
+    pub accent_alt: Hsla,
     /// Базовый размер основного шрифта в пикселях.
     pub font_size: f32,
     /// Тёмный или светлый режим палитры.
@@ -398,6 +442,8 @@ impl ResolvedTheme {
             warning: rgba(0xd29922ff).into(),
             danger: rgba(0xda3633ff).into(),
             danger_foreground: rgba(0xffffffff).into(),
+            accent_info: default_accent_info(mode),
+            accent_alt: default_accent_alt(mode),
         }
     }
 
@@ -455,6 +501,8 @@ impl ResolvedTheme {
             theme.warning = colors.warning;
             theme.danger = colors.danger;
             theme.danger_foreground = colors.danger_foreground;
+            theme.colors.blue = colors.accent_info;
+            theme.colors.cyan = colors.accent_alt;
             theme.progress_bar = colors.primary;
 
             theme.tokens.background = colors.background.into();

@@ -2,7 +2,7 @@
 
 use super::components::*;
 use super::*;
-use crate::storage::resolver;
+use gpui_kit::prelude::FluentBuilder;
 
 impl PeerlyView {
     /// Отрисовывает модальное окно входящего предложения обмена файлами.
@@ -443,7 +443,7 @@ impl PeerlyView {
                 };
 
                 div()
-                    .id(("transfer-waiting-bar", transfer_id.as_u128() as u64))
+                    .id(("transfer-waiting-bar", transfer_id.as_u64_pair().0))
                     .relative()
                     .w_full()
                     .h(bar_height)
@@ -673,7 +673,11 @@ impl PeerlyView {
                 hashes_by_path
                     .get(row.relative_path.as_str())
                     .map(String::as_str)
-                    .or(transfer.file_hash_hex.as_deref())
+                    .or_else(|| {
+                        (transfer.entries.len() <= 1)
+                            .then_some(transfer.file_hash_hex.as_deref())
+                            .flatten()
+                    })
             };
             rows_col = rows_col.child(self.render_report_tree_row(idx, row, hash_hex, cx));
         }
@@ -697,8 +701,11 @@ impl PeerlyView {
         };
         let reveal_target = if transfer.entries.len() > 1
             && let Some(first) = transfer.entries.first()
-        {
-            saved_target.join(resolver::normalize_path(&first.relative_path))
+            && let Ok(resolved) = crate::storage::manifest::resolve_destination_path(
+                &saved_target,
+                &first.relative_path,
+            ) {
+            resolved
         } else {
             saved_target.clone()
         };
@@ -842,11 +849,23 @@ impl PeerlyView {
                     .min_w_0()
                     .child(name_row)
                     .child(
-                        div()
+                        h_flex()
                             .flex_shrink_0()
-                            .text_xs()
-                            .text_color(theme.muted_foreground)
-                            .child(format_bytes(row.size, self.locale())),
+                            .items_center()
+                            .gap_1p5()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .child(format_bytes(row.size, locale)),
+                            )
+                            .when(hash_hex.is_some(), |el| {
+                                el.child(
+                                    Icon::new(IconName::Copy)
+                                        .with_size(px(12.))
+                                        .text_color(theme.muted_foreground.opacity(0.7)),
+                                )
+                            }),
                     ),
             );
 

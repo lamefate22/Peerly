@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::app::handle::NatStatus;
-use gpui_kit::{SharedString, prelude::FluentBuilder};
+use gpui_kit::SharedString;
 
 /// Возвращает единый контейнер карточки модального окна с общими размерами и отступами.
 pub(super) fn modal_card_container(
@@ -478,11 +478,13 @@ impl PeerlyView {
             .into_any_element()
     }
 
-    pub(super) fn render_network_card(&self, cx: &mut Context<Self>) -> AnyElement {
-        let theme = cx.theme();
-        let locale = self.locale();
-
-        let (sig_text, sig_color, sig_icon) = match &self.snapshot.signaling {
+    /// Возвращает текст, цвет и иконку статуса signaling-подключения.
+    fn signaling_status_presentation(
+        &self,
+        theme: &gpui_kit::component::Theme,
+        locale: &UiLocale,
+    ) -> (SharedString, gpui_kit::Hsla, IconName) {
+        match &self.snapshot.signaling {
             SignalingStatus::Registered { encrypted, .. } => {
                 let host = extract_signaling_host(
                     self.snapshot.active_config.network.signaling_url.as_deref(),
@@ -514,90 +516,65 @@ impl PeerlyView {
                 theme.muted_foreground,
                 IconName::ShieldOff,
             ),
-        };
-
-        let mut listen_rows = v_flex().gap_1().min_w_0();
-        let has_any_addr = !self.snapshot.external_addresses.is_empty()
-            || !self.snapshot.listen_addresses.is_empty();
-        if !has_any_addr {
-            listen_rows = listen_rows.child(
-                div()
-                    .text_xs()
-                    .text_color(theme.muted_foreground)
-                    .child(locale.no_listen_addresses.clone()),
-            );
-        } else {
-            let public_badge_color = if self.snapshot.nat_status == NatStatus::DirectExternal {
-                theme.success
-            } else {
-                theme.colors.blue
-            };
-            let mut row_idx = 0usize;
-            let mut build_addr_row =
-                |addr: &Multiaddr,
-                 badge: SharedString,
-                 badge_color: gpui_kit::Hsla,
-                 badge_bg: gpui_kit::Hsla,
-                 text_color: gpui_kit::Hsla| {
-                    let addr_str = addr.to_string();
-                    let addr_for_copy = addr_str.clone();
-                    let idx = row_idx;
-                    row_idx += 1;
-                    h_flex()
-                        .items_center()
-                        .justify_between()
-                        .gap_2()
-                        .min_w_0()
-                        .child(
-                            div()
-                                .flex_shrink_0()
-                                .px_1p5()
-                                .py_0p5()
-                                .rounded(px(4.))
-                                .bg(badge_bg)
-                                .text_xs()
-                                .text_color(badge_color)
-                                .child(badge),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .text_xs()
-                                .text_color(text_color)
-                                .child(addr_str),
-                        )
-                        .child(
-                            Button::new(("copy-own-addr", idx))
-                                .ghost()
-                                .xsmall()
-                                .icon(IconName::Copy)
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.copy_text(addr_for_copy.clone(), cx);
-                                })),
-                        )
-                };
-            for addr in &self.snapshot.external_addresses {
-                listen_rows = listen_rows.child(build_addr_row(
-                    addr,
-                    locale.address_public_badge.clone(),
-                    public_badge_color,
-                    public_badge_color.opacity(0.16),
-                    theme.foreground,
-                ));
-            }
-            for addr in &self.snapshot.listen_addresses {
-                listen_rows = listen_rows.child(build_addr_row(
-                    addr,
-                    locale.address_local_badge.clone(),
-                    theme.muted_foreground,
-                    theme.popover,
-                    theme.muted_foreground,
-                ));
-            }
         }
-        let warning_color = theme.warning;
-        let build_warning_row = |text: SharedString| {
+    }
+
+    /// Отрисовывает одну строку собственного сетевого адреса с бейджем и кнопкой копирования.
+    fn build_own_addr_row(
+        &self,
+        idx: usize,
+        addr: &Multiaddr,
+        badge: SharedString,
+        colors: (gpui_kit::Hsla, gpui_kit::Hsla, gpui_kit::Hsla),
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let (badge_color, badge_bg, text_color) = colors;
+        let addr_str: SharedString = addr.to_string().into();
+        let addr_for_copy = addr_str.clone();
+        h_flex()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .min_w_0()
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .px_1p5()
+                    .py_0p5()
+                    .rounded(px(4.))
+                    .bg(badge_bg)
+                    .text_xs()
+                    .text_color(badge_color)
+                    .child(badge),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .text_xs()
+                    .text_color(text_color)
+                    .child(addr_str),
+            )
+            .child(
+                Button::new(("copy-own-addr", idx))
+                    .ghost()
+                    .xsmall()
+                    .icon(IconName::Copy)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.copy_text(addr_for_copy.to_string(), cx);
+                    })),
+            )
+            .into_any_element()
+    }
+
+    /// Отрисовывает блок предупреждений о TUN VPN и/или переназначении портов NAT.
+    fn render_network_warnings(
+        &self,
+        warning_color: gpui_kit::Hsla,
+        locale: &UiLocale,
+    ) -> Vec<AnyElement> {
+        let build_row = |text: SharedString| {
             h_flex()
                 .items_center()
                 .gap_2()
@@ -609,15 +586,23 @@ impl PeerlyView {
                         .text_color(warning_color),
                 )
                 .child(text)
+                .into_any_element()
         };
-        let tun_warning = self
-            .snapshot
-            .tun_detected
-            .then(|| build_warning_row(locale.tun_vpn_warning.clone()));
-        let nat_warning = (self.snapshot.nat_status == NatStatus::PortRewriting)
-            .then(|| build_warning_row(locale.nat_port_rewriting_warning.clone()));
+        let mut warnings = Vec::with_capacity(2);
+        if self.snapshot.tun_detected {
+            warnings.push(build_row(locale.tun_vpn_warning.clone()));
+        }
+        if self.snapshot.nat_status == NatStatus::PortRewriting {
+            warnings.push(build_row(locale.nat_port_rewriting_warning.clone()));
+        }
+        warnings
+    }
 
-        let code_pill = match &self.snapshot.signaling {
+    /// Отрисовывает пилюлю собственного кода signaling или заглушку.
+    fn render_signaling_code_pill(&self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme();
+        let locale = self.locale();
+        match &self.snapshot.signaling {
             SignalingStatus::Registered { code, .. } => {
                 let code_for_copy = code.clone();
                 Button::new("copy-own-signaling-code")
@@ -640,15 +625,70 @@ impl PeerlyView {
                 .text_color(theme.muted_foreground)
                 .child(locale.signaling_code_placeholder.clone())
                 .into_any_element(),
-        };
+        }
+    }
 
-        v_flex()
+    pub(super) fn render_network_card(&self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme();
+        let locale = self.locale();
+        let (sig_text, sig_color, sig_icon) = self.signaling_status_presentation(theme, locale);
+        let popover = theme.popover;
+        let border = theme.border;
+        let muted = theme.muted;
+        let muted_fg = theme.muted_foreground;
+        let fg = theme.foreground;
+        let accent_info = theme.colors.blue;
+        let warning_color = theme.warning;
+        let public_badge_color = if self.snapshot.nat_status == NatStatus::DirectExternal {
+            theme.success
+        } else {
+            accent_info
+        };
+        let label_heading = locale.listen_addresses_label.clone();
+        let label_empty = locale.no_listen_addresses.clone();
+        let public_badge = locale.address_public_badge.clone();
+        let local_badge = locale.address_local_badge.clone();
+        let connect_label = locale.connect_button.clone();
+        let warnings = self.render_network_warnings(warning_color, locale);
+        let code_pill = self.render_signaling_code_pill(cx);
+
+        let mut listen_rows = v_flex().gap_1().min_w_0();
+        let has_any_addr = !self.snapshot.external_addresses.is_empty()
+            || !self.snapshot.listen_addresses.is_empty();
+        if !has_any_addr {
+            listen_rows =
+                listen_rows.child(div().text_xs().text_color(muted_fg).child(label_empty));
+        } else {
+            let mut row_idx = 0usize;
+            for addr in &self.snapshot.external_addresses {
+                listen_rows = listen_rows.child(self.build_own_addr_row(
+                    row_idx,
+                    addr,
+                    public_badge.clone(),
+                    (public_badge_color, public_badge_color.opacity(0.16), fg),
+                    cx,
+                ));
+                row_idx += 1;
+            }
+            for addr in &self.snapshot.listen_addresses {
+                listen_rows = listen_rows.child(self.build_own_addr_row(
+                    row_idx,
+                    addr,
+                    local_badge.clone(),
+                    (muted_fg, popover, muted_fg),
+                    cx,
+                ));
+                row_idx += 1;
+            }
+        }
+
+        let mut card = v_flex()
             .gap_3()
             .p_4()
             .rounded(px(12.))
-            .bg(theme.popover)
+            .bg(popover)
             .border_1()
-            .border_color(theme.border)
+            .border_color(border)
             .child(
                 h_flex()
                     .justify_between()
@@ -658,17 +698,13 @@ impl PeerlyView {
                         h_flex()
                             .items_center()
                             .gap_2()
-                            .child(
-                                Icon::new(IconName::Globe)
-                                    .small()
-                                    .text_color(theme.colors.blue),
-                            )
+                            .child(Icon::new(IconName::Globe).small().text_color(accent_info))
                             .child(
                                 div()
                                     .text_sm()
                                     .font_weight(FontWeight::MEDIUM)
-                                    .text_color(theme.muted_foreground)
-                                    .child(locale.listen_addresses_label.clone()),
+                                    .text_color(muted_fg)
+                                    .child(label_heading),
                             ),
                     )
                     .child(
@@ -676,12 +712,7 @@ impl PeerlyView {
                             .items_center()
                             .gap_2()
                             .min_w_0()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(theme.muted_foreground)
-                                    .child(sig_text),
-                            )
+                            .child(div().text_xs().text_color(muted_fg).child(sig_text))
                             .child(Icon::new(sig_icon).small().text_color(sig_color)),
                     ),
             )
@@ -693,39 +724,42 @@ impl PeerlyView {
                     .px_3()
                     .py_2()
                     .rounded(px(8.))
-                    .bg(theme.muted)
+                    .bg(muted)
                     .border_1()
-                    .border_color(theme.border)
+                    .border_color(border)
                     .child(listen_rows),
-            )
-            .when_some(tun_warning, |el, warning| el.child(warning))
-            .when_some(nat_warning, |el, warning| el.child(warning))
-            .child(
-                h_flex()
-                    .gap_2()
-                    .items_center()
-                    .child(code_pill)
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                cx.stop_propagation();
-                            })
-                            .child(Input::new(&self.connect_input).cleanable(true)),
-                    )
-                    .child(
-                        Button::new("connect-peer")
-                            .primary()
-                            .rounded(px(999.))
-                            .icon(IconName::ArrowUpRight)
-                            .label(locale.connect_button.clone())
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.connect_by_input(window, cx);
-                            })),
-                    ),
-            )
-            .into_any_element()
+            );
+
+        for warning in warnings {
+            card = card.child(warning);
+        }
+
+        card.child(
+            h_flex()
+                .gap_2()
+                .items_center()
+                .child(code_pill)
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                            cx.stop_propagation();
+                        })
+                        .child(Input::new(&self.connect_input).cleanable(true)),
+                )
+                .child(
+                    Button::new("connect-peer")
+                        .primary()
+                        .rounded(px(999.))
+                        .icon(IconName::ArrowUpRight)
+                        .label(connect_label)
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.connect_by_input(window, cx);
+                        })),
+                ),
+        )
+        .into_any_element()
     }
 
     pub(super) fn render_peers_panel(&self, cx: &mut Context<Self>) -> AnyElement {

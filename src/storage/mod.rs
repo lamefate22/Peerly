@@ -3,5 +3,4 @@
 pub mod chunker;
 pub mod hasher;
 pub mod manifest;
-pub mod resolver;
 pub mod resume;

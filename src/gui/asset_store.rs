@@ -71,34 +71,46 @@ pub(crate) fn sanitize_custom_toml_filename(
     }
 }
 
-/// Подбирает уникальное имя внутри `target_dir`, не перезаписывая существующий файл.
-pub(crate) fn unique_toml_dest_path(target_dir: &Path, file_name: &str) -> PathBuf {
-    let direct = target_dir.join(file_name);
-    if !direct.exists() {
-        return direct;
-    }
-    let stem = file_name.strip_suffix(".toml").unwrap_or(file_name);
-    for idx in 1..10_000usize {
-        let candidate = target_dir.join(format!("{stem}-{idx}.toml"));
-        if !candidate.exists() {
-            return candidate;
-        }
-    }
-    target_dir.join(format!("{stem}-{}.toml", uuid::Uuid::new_v4()))
-}
-
-/// Копирует проверенный `.toml`-ресурс в каталог приложения без перезаписи чужих файлов.
+/// Копирует проверенный `.toml`-ресурс в каталог приложения без перезаписи чужих файлов (без TOCTOU).
 pub(crate) fn install_custom_asset_file(
     raw_toml: &str,
     file_name: &str,
     target_dir: &Path,
     map_err: impl Fn(PathBuf, String) -> PeerlyError,
 ) -> Result<PathBuf, PeerlyError> {
+    use std::io::Write;
     fs::create_dir_all(target_dir)
         .map_err(|source| map_err(target_dir.to_path_buf(), source.to_string()))?;
 
-    let dest_path = unique_toml_dest_path(target_dir, file_name);
-    fs::write(&dest_path, raw_toml)
+    let stem = file_name.strip_suffix(".toml").unwrap_or(file_name);
+    for idx in 0..10_000usize {
+        let candidate_name = if idx == 0 {
+            file_name.to_string()
+        } else {
+            format!("{stem}-{idx}.toml")
+        };
+        let dest_path = target_dir.join(candidate_name);
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&dest_path)
+        {
+            Ok(mut file) => {
+                file.write_all(raw_toml.as_bytes())
+                    .map_err(|source| map_err(dest_path.clone(), source.to_string()))?;
+                return Ok(dest_path);
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(source) => return Err(map_err(dest_path, source.to_string())),
+        }
+    }
+    let dest_path = target_dir.join(format!("{stem}-{}.toml", uuid::Uuid::new_v4()));
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&dest_path)
+        .map_err(|source| map_err(dest_path.clone(), source.to_string()))?;
+    file.write_all(raw_toml.as_bytes())
         .map_err(|source| map_err(dest_path.clone(), source.to_string()))?;
     Ok(dest_path)
 }

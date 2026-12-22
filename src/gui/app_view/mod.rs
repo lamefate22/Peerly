@@ -39,8 +39,8 @@ use gpui_kit::component::{
 use gpui_kit::{
     Animation, AnimationExt as _, AnyElement, AppContext as _, ClipboardItem, Context, Entity,
     ExternalPaths, Focusable as _, FontWeight, InteractiveElement as _, IntoElement, MouseButton,
-    ParentElement as _, PathPromptOptions, Render, StatefulInteractiveElement as _, Styled as _,
-    Subscription, Window, WindowControlArea, anchored, deferred, div, ease_in_out,
+    ParentElement as _, PathPromptOptions, Render, SharedString, StatefulInteractiveElement as _,
+    Styled as _, Subscription, Window, WindowControlArea, anchored, deferred, div, ease_in_out,
     linear_color_stop, linear_gradient, px, relative, rgba,
 };
 use libp2p::{Multiaddr, PeerId, multiaddr::Protocol};
@@ -304,6 +304,7 @@ pub struct PeerlyView {
     handle: AppHandle,
     app_dir: PathBuf,
     snapshot: AppSnapshot,
+    local_peer_id_text: SharedString,
     selected_download_dir: PathBuf,
     connect_input: Entity<InputState>,
     settings_history_limit_input: Entity<InputState>,
@@ -365,6 +366,7 @@ impl PeerlyView {
         cx: &mut Context<Self>,
     ) -> Self {
         let initial = handle.snapshot();
+        let local_peer_id_text: SharedString = initial.local_peer_id.to_string().into();
         let selected_download_dir = initial.default_download_dir.clone();
         let active_locale = locales
             .get(active_locale_index)
@@ -433,6 +435,7 @@ impl PeerlyView {
             handle,
             app_dir,
             snapshot: initial,
+            local_peer_id_text,
             selected_peer: None,
             pending_select_peer: None,
             pending_select_signaling_known: None,
@@ -1362,8 +1365,17 @@ impl PeerlyView {
                 .background_executor()
                 .spawn(async move {
                     let mut items = Vec::with_capacity(paths.len());
+                    let mut errors = Vec::new();
                     for path in paths {
-                        let is_dir = std::fs::metadata(&path).is_ok_and(|m| m.is_dir());
+                        let meta = match std::fs::metadata(&path) {
+                            Ok(meta) => meta,
+                            Err(err) => {
+                                tracing::warn!(%err, path = %path.display(), "Skipping unreadable selected path");
+                                errors.push(format!("{}: {err}", path.display()));
+                                continue;
+                            }
+                        };
+                        let is_dir = meta.is_dir();
                         let label = path
                             .file_name()
                             .and_then(|s| s.to_str())
@@ -1375,12 +1387,16 @@ impl PeerlyView {
                             is_dir,
                         });
                     }
-                    items
+                    (items, errors)
                 })
                 .await;
 
             let _ = this.update(cx, |view, cx| {
-                for item in classified {
+                let (items, errors) = classified;
+                if let Some(first_err) = errors.first() {
+                    view.show_notice(first_err.clone(), NoticeLevel::Critical, cx);
+                }
+                for item in items {
                     if !view
                         .selected_sources
                         .iter()
@@ -1530,8 +1546,8 @@ impl Render for PeerlyView {
             );
         }
 
-        let local_peer = self.snapshot.local_peer_id.to_string();
-        let peer_for_copy = local_peer.clone();
+        let local_peer = self.local_peer_id_text.clone();
+        let peer_for_copy = local_peer.to_string();
 
         let content = v_flex()
             .flex_1()
